@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  CheckCircle2,
+  Database,
   FileText,
   Layers,
   Mic,
@@ -8,11 +10,16 @@ import {
   SendHorizontal,
   Trash2,
 } from 'lucide-react';
-import type { IdeaNote, IdeaTargetFile } from '../../types/nodedeck';
+import type { IdeaNote, ProjectEntry } from '../../types/nodedeck';
 import {
+  buildDynamicIdeaFilterTags,
   buildIdeaFrontmatterPreview,
+  extractIdeaTags,
+  isInboxIdea,
+  normalizeTagSlug,
   routeIdeaLocally,
 } from '../../utils/ideaRouter';
+import { TextInput } from '../../components/ui/TextInput';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -51,32 +58,25 @@ interface SpeechWindow extends Window {
 
 interface IdeasTabProps {
   ideas: IdeaNote[];
+  projects: ProjectEntry[];
+  focusRequestId?: number;
   onAddIdea: (text: string, source: 'text' | 'voice') => Promise<IdeaNote>;
   onDeleteIdea: (ideaId: string) => Promise<void>;
   onBatchTriage: () => Promise<void>;
   onNotify: (tone: 'info' | 'success' | 'warn' | 'error', message: string) => void;
 }
 
-type DomainFilter = 'all' | IdeaTargetFile;
-
-const DOMAIN_TABS: Array<{ id: DomainFilter; label: string }> = [
-  { id: 'all', label: 'Todas' },
-  { id: 'minecraft.md', label: 'minecraft.md' },
-  { id: 'web.md', label: 'web.md' },
-  { id: 'nodedeck.md', label: 'nodedeck.md' },
-  { id: 'career.md', label: 'career.md' },
-  { id: 'inbox.md', label: 'inbox.md' },
-];
-
 export function IdeasTab({
   ideas,
+  projects,
+  focusRequestId = 0,
   onAddIdea,
   onDeleteIdea,
   onBatchTriage,
   onNotify,
 }: IdeasTabProps) {
   const [inputText, setInputText] = useState('');
-  const [activeDomain, setActiveDomain] = useState<DomainFilter>('all');
+  const [activeTag, setActiveTag] = useState<string>('all');
   const [selectedIdeaId, setSelectedIdeaId] = useState<string | null>(
     ideas[0]?.id ?? null
   );
@@ -84,7 +84,15 @@ export function IdeasTab({
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [inputSource, setInputSource] = useState<'text' | 'voice'>('text');
   const [triaging, setTriaging] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const captureInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (focusRequestId > 0) {
+      captureInputRef.current?.focus();
+    }
+  }, [focusRequestId]);
 
   useEffect(() => {
     return () => {
@@ -96,18 +104,36 @@ export function IdeasTab({
     };
   }, []);
 
+  const discoveredSlugs = useMemo(
+    () => projects.map((project) => normalizeTagSlug(project.name)).filter(Boolean),
+    [projects]
+  );
+
+  const dynamicFilterTabs = useMemo(() => {
+    const tags = buildDynamicIdeaFilterTags(
+      ideas,
+      projects.map((p) => p.name)
+    );
+    return [
+      { id: 'all', label: 'Todas' },
+      { id: 'inbox', label: 'inbox' },
+      ...tags.map((tag) => ({ id: tag, label: `#${tag}` })),
+    ];
+  }, [ideas, projects]);
+
   const liveRoute = useMemo(() => {
     if (!inputText.trim()) return null;
-    return routeIdeaLocally(inputText);
-  }, [inputText]);
+    return routeIdeaLocally(inputText, discoveredSlugs);
+  }, [inputText, discoveredSlugs]);
 
   const filteredIdeas = useMemo(() => {
-    if (activeDomain === 'all') return ideas;
-    return ideas.filter((note) => note.targetFile === activeDomain);
-  }, [ideas, activeDomain]);
+    if (activeTag === 'all') return ideas;
+    if (activeTag === 'inbox') return ideas.filter(isInboxIdea);
+    return ideas.filter((note) => extractIdeaTags(note).includes(activeTag));
+  }, [ideas, activeTag]);
 
   const inboxCount = useMemo(
-    () => ideas.filter((note) => note.targetFile === 'inbox.md').length,
+    () => ideas.filter(isInboxIdea).length,
     [ideas]
   );
 
@@ -136,17 +162,31 @@ export function IdeasTab({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = inputText.trim();
-    if (!trimmed) {
-      onNotify('warn', 'Escribe una idea antes de guardar.');
+    if (!trimmed || submitting) {
+      if (!trimmed) {
+        onNotify('warn', 'Escribe una idea antes de guardar.');
+      }
       return;
     }
 
-    const created = await onAddIdea(trimmed, inputSource);
-    setInputText('');
-    setInputSource('text');
-    setSelectedIdeaId(created.id);
-    if (activeDomain !== 'all' && activeDomain !== created.targetFile) {
-      setActiveDomain(created.targetFile);
+    setSubmitting(true);
+    try {
+      const created = await onAddIdea(trimmed, inputSource);
+      setInputText('');
+      setInputSource('text');
+      setSelectedIdeaId(created.id);
+      const createdTags = extractIdeaTags(created);
+      if (
+        activeTag !== 'all' &&
+        !(activeTag === 'inbox' && isInboxIdea(created)) &&
+        !createdTags.includes(activeTag)
+      ) {
+        setActiveTag(isInboxIdea(created) ? 'inbox' : (createdTags[0] ?? 'all'));
+      }
+    } catch {
+      // Error toast is already surfaced by App.tsx
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -229,9 +269,10 @@ export function IdeasTab({
     }
   };
 
-  const domainCount = (domain: DomainFilter): number => {
-    if (domain === 'all') return ideas.length;
-    return ideas.filter((i) => i.targetFile === domain).length;
+  const tagCount = (filterId: string): number => {
+    if (filterId === 'all') return ideas.length;
+    if (filterId === 'inbox') return inboxCount;
+    return ideas.filter((note) => extractIdeaTags(note).includes(filterId)).length;
   };
 
   return (
@@ -245,16 +286,20 @@ export function IdeasTab({
           <label htmlFor="idea-capture-input" className="sr-only">
             Escribir nueva idea
           </label>
-          <input
+          <TextInput
+            ref={captureInputRef}
             id="idea-capture-input"
-            type="text"
+            size="lg"
+            containerClassName="flex-1"
+            className="text-sm"
             value={inputText}
             onChange={(e) => {
               setInputText(e.target.value);
               setInputSource('text');
             }}
-            placeholder="Escribe una idea o usa #mc, #web, #study, #deck... (Enter)"
-            className="flex-1 h-10 px-3.5 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-sm text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+            clearable
+            onClear={() => setInputText('')}
+            placeholder="Escribe una idea con múltiples #etiquetas (ej. #node-red #minecraft)... (Enter)"
           />
 
           <button
@@ -300,27 +345,28 @@ export function IdeasTab({
 
           <button
             type="submit"
-            className="h-10 px-4 rounded-lg bg-[var(--nd-accent)] text-white text-xs font-semibold flex items-center gap-1.5 hover:brightness-110 transition cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+            disabled={submitting}
+            className="h-10 px-4 rounded-lg bg-[var(--nd-accent)] text-white text-xs font-semibold flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50 transition cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
           >
             <SendHorizontal className="w-3.5 h-3.5" />
             <span>Guardar</span>
           </button>
         </form>
 
-        {/* Live deterministic routing readout */}
+        {/* Live deterministic multi-tag routing readout */}
         <div className="flex items-center justify-between gap-3 text-[11.5px] flex-wrap">
           <div className="font-mono text-[var(--nd-fg-muted)]">
             {liveRoute ? (
               <span>
-                Destino:{' '}
+                Etiquetas:{' '}
                 <strong className="text-[var(--nd-accent)]">
-                  ideas/{liveRoute.targetFile}
+                  {liveRoute.tags.map((t) => `#${t}`).join(' ')}
                 </strong>{' '}
-                · {liveRoute.matchedRule} · 0 tokens
+                · {liveRoute.matchedRule} · SQLite · 0 tokens
               </span>
             ) : (
               <span>
-                Prefijos: #mc · #web · #study · #deck · sin prefijo va a inbox.md
+                Usa cualquier #etiqueta o nombre de proyecto · sin coincidencia va a inbox
               </span>
             )}
           </div>
@@ -333,23 +379,23 @@ export function IdeasTab({
         </div>
       </section>
 
-      {/* Domain Filter Bar + Batch AI Triage Button */}
+      {/* Dynamic Multi-Tag Filter Bar + Batch AI Triage Button */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div
           role="tablist"
-          aria-label="Archivos de destino de ideas"
-          className="flex items-center gap-1 p-1 rounded-lg bg-[var(--nd-surface)] border border-[var(--nd-border)] overflow-x-auto"
+          aria-label="Filtros dinámicos por etiqueta"
+          className="flex items-center gap-1 p-1 rounded-lg bg-[var(--nd-surface)] border border-[var(--nd-border)] overflow-x-auto max-w-full"
         >
-          {DOMAIN_TABS.map((tab) => {
-            const active = activeDomain === tab.id;
-            const count = domainCount(tab.id);
+          {dynamicFilterTabs.map((tab) => {
+            const active = activeTag === tab.id;
+            const count = tagCount(tab.id);
             return (
               <button
                 key={tab.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveDomain(tab.id)}
+                onClick={() => setActiveTag(tab.id)}
                 className={`h-7 px-2.5 rounded-md text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-[var(--nd-accent-soft)] text-[var(--nd-fg)] font-semibold border border-[var(--nd-accent)]/40'
@@ -371,8 +417,8 @@ export function IdeasTab({
           disabled={inboxCount === 0 || triaging}
           title={
             inboxCount === 0
-              ? 'No hay notas pendientes en inbox.md'
-              : `Clasifica ${inboxCount} notas de inbox.md en una sola llamada por lote`
+              ? 'No hay notas pendientes en inbox'
+              : `Clasifica ${inboxCount} notas de inbox en una sola llamada por lote`
           }
           className="h-8 px-3 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] hover:bg-[var(--nd-surface-muted)] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-[var(--nd-fg)] flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
@@ -385,7 +431,7 @@ export function IdeasTab({
         </button>
       </div>
 
-      {/* Main Split: Captured List + YAML Frontmatter Preview */}
+      {/* Main Split: Captured SQLite Multi-Tag List + Preview */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Notes list */}
         <section
@@ -396,7 +442,11 @@ export function IdeasTab({
             <div className="p-8 text-center text-xs text-[var(--nd-fg-muted)]">
               Sin ideas en{' '}
               <span className="font-mono text-[var(--nd-fg)]">
-                {activeDomain === 'all' ? 'ningún archivo' : activeDomain}
+                {activeTag === 'all'
+                  ? 'ninguna etiqueta'
+                  : activeTag === 'inbox'
+                    ? 'inbox'
+                    : `#${activeTag}`}
               </span>
               . Escribe arriba o pulsa el micrófono.
             </div>
@@ -404,6 +454,8 @@ export function IdeasTab({
             <div className="divide-y divide-[var(--nd-border)]">
               {filteredIdeas.map((note) => {
                 const isSelected = selectedIdea?.id === note.id;
+                const displayTags = extractIdeaTags(note);
+                const inInbox = isInboxIdea(note);
                 return (
                   <div
                     key={note.id}
@@ -414,24 +466,44 @@ export function IdeasTab({
                     <button
                       type="button"
                       onClick={() => setSelectedIdeaId(note.id)}
-                      className="text-left min-w-0 flex-1 space-y-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] rounded"
+                      className="text-left min-w-0 flex-1 space-y-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] rounded"
                     >
                       <p className="text-xs font-medium text-[var(--nd-fg)] leading-snug">
                         {note.cleanText}
                       </p>
-                      <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--nd-fg-muted)] flex-wrap">
-                        <span className="text-[var(--nd-accent)]">
-                          ideas/{note.targetFile}
-                        </span>
-                        {note.tags.length > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {note.tags.map((t) => `#${t}`).join(' ')}
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {inInbox ? (
+                          <span className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-[10.5px] font-mono text-[var(--nd-warn)]">
+                            #inbox
+                          </span>
+                        ) : (
+                          displayTags.map((tag) => (
+                            <span
+                              key={`${note.id}-${tag}`}
+                              className="px-1.5 py-0.5 rounded border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-[10.5px] font-mono text-[var(--nd-accent)]"
+                            >
+                              #{tag}
                             </span>
-                          </>
+                          ))
                         )}
-                        <span aria-hidden="true">·</span>
+
+                        <span className="text-[10.5px] font-mono text-[var(--nd-fg-muted)] flex items-center gap-1 ml-0.5">
+                          {note.obsidianSynced ? (
+                            <>
+                              <CheckCircle2 className="w-3 h-3 text-[var(--nd-ok)]" />
+                              <span>Obsidian</span>
+                            </>
+                          ) : (
+                            <>
+                              <Database className="w-3 h-3 text-[var(--nd-fg-subtle)]" />
+                              <span>SQLite</span>
+                            </>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--nd-fg-muted)] flex-wrap">
                         <span>{note.matchedRule}</span>
                         <span aria-hidden="true">·</span>
                         <span className="tabular-nums">{note.createdAt}</span>
@@ -446,7 +518,7 @@ export function IdeasTab({
 
                     <button
                       type="button"
-                      onClick={() => onDeleteIdea(note.id)}
+                      onClick={() => void onDeleteIdea(note.id)}
                       aria-label={`Eliminar idea: ${note.cleanText}`}
                       title="Eliminar nota"
                       className="w-7 h-7 rounded-md text-[var(--nd-fg-subtle)] hover:text-[var(--nd-err)] hover:bg-[var(--nd-surface-muted)] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
@@ -460,9 +532,9 @@ export function IdeasTab({
           )}
         </section>
 
-        {/* Markdown + YAML Frontmatter Preview */}
+        {/* Markdown + Obsidian Mirror Preview */}
         <section
-          aria-label="Vista previa Markdown"
+          aria-label="Vista previa Obsidian y SQLite"
           className="lg:col-span-5 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)] overflow-hidden"
         >
           <div className="px-4 py-3 border-b border-[var(--nd-border)] flex items-center justify-between gap-2">
@@ -470,14 +542,16 @@ export function IdeasTab({
               <FileText className="w-3.5 h-3.5 text-[var(--nd-accent)] shrink-0" />
               <h2 className="text-xs font-semibold text-[var(--nd-fg)] truncate">
                 {liveRoute
-                  ? `Borrador · ideas/${liveRoute.targetFile}`
+                  ? `Borrador · ${liveRoute.tags.map((t) => `#${t}`).join(' ')}`
                   : selectedIdea
-                    ? `ideas/${selectedIdea.targetFile}`
-                    : 'Vista previa Markdown'}
+                    ? selectedIdea.obsidianSynced
+                      ? 'Espejo Obsidian sincronizado'
+                      : 'Registro SQLite local'
+                    : 'Vista previa de nota'}
               </h2>
             </div>
             <span className="font-mono text-[10.5px] text-[var(--nd-fg-subtle)] shrink-0">
-              YAML
+              SQLite · YAML
             </span>
           </div>
 
@@ -488,7 +562,7 @@ export function IdeasTab({
               </pre>
             ) : (
               <p className="text-xs text-[var(--nd-fg-muted)]">
-                Selecciona una nota o escribe arriba para ver el bloque Markdown y YAML.
+                Selecciona una nota o escribe arriba para ver las etiquetas y el bloque YAML.
               </p>
             )}
           </div>

@@ -6,70 +6,7 @@ from typing import Any, Iterable, Optional
 
 import aiosqlite
 
-
-SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS ideas (
-    id TEXT PRIMARY KEY,
-    content TEXT NOT NULL,
-    raw_text TEXT NOT NULL,
-    target_file TEXT NOT NULL DEFAULT 'inbox.md',
-    matched_rule TEXT NOT NULL DEFAULT 'Sin coincidencia (inbox)',
-    status TEXT NOT NULL DEFAULT 'inbox',
-    source TEXT NOT NULL DEFAULT 'text',
-    triaged_by_batch INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS idea_tags (
-    idea_id TEXT NOT NULL,
-    tag TEXT NOT NULL,
-    PRIMARY KEY (idea_id, tag),
-    FOREIGN KEY (idea_id) REFERENCES ideas(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_idea_tags_tag ON idea_tags(tag);
-
-CREATE TABLE IF NOT EXISTS services (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    command TEXT NOT NULL,
-    cwd TEXT NOT NULL,
-    auto_start INTEGER NOT NULL DEFAULT 0,
-    policy TEXT NOT NULL DEFAULT 'on-demand',
-    idle_ttl_seconds INTEGER NOT NULL DEFAULT 300,
-    source TEXT NOT NULL DEFAULT 'manual',
-    manifest_path TEXT
-);
-
-CREATE TABLE IF NOT EXISTS career_tracks (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    completed_steps INTEGER NOT NULL DEFAULT 0,
-    total_steps INTEGER NOT NULL DEFAULT 8,
-    current_milestone TEXT NOT NULL,
-    milestones_json TEXT NOT NULL,
-    streak_days INTEGER NOT NULL DEFAULT 1,
-    is_active INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS kv_state (
-    key TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    level INTEGER NOT NULL,
-    action TEXT NOT NULL,
-    status TEXT NOT NULL,
-    summary TEXT NOT NULL
-);
-"""
+from app.core.migrations import run_migrations_async
 
 
 class Database:
@@ -83,8 +20,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
-        await self._conn.executescript(SCHEMA_SQL)
-        await self._conn.commit()
+        await run_migrations_async(self._conn)
 
     async def close(self) -> None:
         if self._conn is not None:

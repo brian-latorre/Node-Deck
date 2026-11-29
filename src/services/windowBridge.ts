@@ -3,6 +3,7 @@ export interface PyWebViewApi {
   hide_to_tray?: () => Promise<void> | void;
   toggle_maximize?: () => Promise<boolean> | boolean | void;
   close?: () => Promise<void> | void;
+  redock_top_vertical?: () => Promise<unknown> | unknown;
 }
 
 declare global {
@@ -13,7 +14,12 @@ declare global {
   }
 }
 
-export type WindowAction = 'minimize' | 'hideToTray' | 'toggleMaximize' | 'close';
+export type WindowAction =
+  | 'minimize'
+  | 'hideToTray'
+  | 'toggleMaximize'
+  | 'close'
+  | 'redockTopVertical';
 
 export interface WindowBridgeResult {
   native: boolean;
@@ -44,9 +50,17 @@ export async function invokeWindowAction(
         await api.toggle_maximize();
         return { native: true, action, message: 'Tamaño de ventana actualizado.' };
       }
+      if (action === 'redockTopVertical' && api.redock_top_vertical) {
+        await api.redock_top_vertical();
+        return {
+          native: true,
+          action,
+          message: 'Ventana reanclada en monitor vertical.',
+        };
+      }
       if (action === 'close' && api.close) {
         await api.close();
-        return { native: true, action, message: 'Cerrando NodeDeck.' };
+        return { native: true, action, message: 'Oculto en bandeja del sistema.' };
       }
     } catch {
       return {
@@ -61,6 +75,8 @@ export async function invokeWindowAction(
     minimize: 'Vista previa: minimizado simulado (pywebview no detectado).',
     hideToTray: 'Vista previa: oculto en bandeja simulado (pywebview no detectado).',
     toggleMaximize: 'Vista previa: maximizado alternado.',
+    redockTopVertical:
+      'Vista previa: reanclaje disponible solo en escritorio nativo.',
     close: 'Vista previa: cierre bloqueado fuera de WebView2.',
   };
 

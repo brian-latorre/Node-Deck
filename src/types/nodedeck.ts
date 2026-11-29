@@ -183,6 +183,7 @@ export interface IdeaNote {
   createdAt: string;
   source: 'text' | 'voice';
   triagedByBatch?: boolean;
+  obsidianSynced?: boolean;
 }
 
 export interface PendingApproval {
@@ -210,11 +211,21 @@ export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warn' | 'error';
   message: string;
+  actor?: 'agent' | 'user';
+  action?: string;
+  undoable?: boolean;
+  undoPayload?: Record<string, unknown>;
 }
 
 export interface ActionResult {
   ok: boolean;
   message: string;
+}
+
+export interface ServiceLogsResponse {
+  serviceId: string;
+  status: ServiceStatus | string;
+  lines: string[];
 }
 
 export interface NodeDeckSnapshot {
@@ -235,24 +246,30 @@ export type WsEventType =
   | 'snapshot'
   | 'pong'
   | 'service_updated'
-  | 'mcp_updated'
-  | 'career_updated'
-  | 'idle_guard_updated'
   | 'agent_tick'
   | 'telemetry_updated'
   | 'idea_added'
+  | 'idea_deleted'
   | 'approval_requested'
   | 'approval_resolved'
-  | 'action_notice';
+  | 'mcp_updated'
+  | 'career_updated'
+  | 'idle_guard_updated'
+  | 'agent_action_toast';
 
 export interface WsEventPayload extends Partial<NodeDeckSnapshot> {
   approval?: PendingApproval;
+  approvalId?: string;
   id?: string;
-  status?: string;
+  idea?: IdeaNote;
+  ideaId?: string;
+  status?: 'approved' | 'rejected' | 'expired' | string;
   approved?: boolean;
   action?: string;
-  actor?: string;
+  actor?: 'agent' | 'user' | string;
   summary?: string;
+  undoable?: boolean;
+  undoPayload?: Record<string, unknown>;
 }
 
 export interface WsEventEnvelope {
@@ -264,13 +281,18 @@ export interface WsEventEnvelope {
 export interface INodeDeckAdapter {
   readonly mode: ConnectionMode;
   getInitialSnapshot(): Promise<NodeDeckSnapshot>;
-  subscribeEvents?(onEvent: (envelope: WsEventEnvelope) => void): () => void;
+  subscribeEvents?(
+    onEvent: (envelope: WsEventEnvelope) => void,
+    onConnectionChange?: (connected: boolean) => void
+  ): () => void;
   resolveApproval(approvalId: string, approved: boolean): Promise<ActionResult>;
+  executeUndo(undoPayload: Record<string, unknown>): Promise<ActionResult>;
   toggleIdleGuard(): Promise<IdleGuardState>;
   controlService(
     serviceId: string,
     action: 'start' | 'stop' | 'restart'
   ): Promise<ServiceItem>;
+  getServiceLogs(serviceId: string, lines?: number): Promise<ServiceLogsResponse>;
   registerScript(payload: RegisterScriptPayload): Promise<ServiceItem>;
   toggleMcpServer(serverId: string): Promise<McpServer[]>;
   applyMcpProfile(profileId: McpProfileId): Promise<McpServer[]>;

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { motion } from 'motion/react';
 
 interface DotProgressBarProps {
@@ -7,7 +8,7 @@ interface DotProgressBarProps {
   compact?: boolean;
 }
 
-export function DotProgressBar({
+export const DotProgressBar = memo(function DotProgressBar({
   percent,
   dots = 16,
   tone = 'accent',
@@ -63,4 +64,4 @@ export function DotProgressBar({
       })}
     </div>
   );
-}
+});

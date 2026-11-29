@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDynamicIdeaFilterTags,
   buildIdeaFrontmatterPreview,
   routeIdeaLocally,
 } from './ideaRouter';
@@ -27,6 +28,24 @@ test('routeIdeaLocally routes explicit prefixes with highest priority', () => {
   assert.equal(deck.targetFile, 'nodedeck.md');
 });
 
+test('routeIdeaLocally supports multiple dynamic hashtags and discovered project slugs', () => {
+  const multi = routeIdeaLocally('#node-red #minecraft conectar alerta de jugadores');
+  assert.deepEqual(multi.tags, ['node-red', 'minecraft']);
+  assert.equal(multi.cleanText, 'conectar alerta de jugadores');
+  assert.equal(multi.targetFile, 'minecraft.md');
+
+  const customOnly = routeIdeaLocally('#obsidian sincronizar notas diarias');
+  assert.deepEqual(customOnly.tags, ['obsidian']);
+  assert.equal(customOnly.targetFile, 'obsidian.md');
+
+  const projectSlugMatch = routeIdeaLocally(
+    'Revisar métricas en nodedeck-engine hoy',
+    ['nodedeck-engine', 'packwiz-smp']
+  );
+  assert.ok(projectSlugMatch.tags.includes('nodedeck-engine'));
+  assert.equal(projectSlugMatch.targetFile, 'nodedeck-engine.md');
+});
+
 test('routeIdeaLocally routes keywords deterministically and falls back to inbox.md', () => {
   const keywordWeb = routeIdeaLocally('Migrar hooks en React para el panel');
   assert.equal(keywordWeb.targetFile, 'web.md');
@@ -37,6 +56,20 @@ test('routeIdeaLocally routes keywords deterministically and falls back to inbox
   const fallback = routeIdeaLocally('Comprar adaptador USB para el escritorio');
   assert.equal(fallback.targetFile, 'inbox.md');
   assert.equal(fallback.matchedRule, 'Sin coincidencia (inbox)');
+});
+
+test('buildDynamicIdeaFilterTags merges note tags and discovered project slugs without static limits', async () => {
+  const adapter = new MockDataAdapter();
+  await adapter.addIdea('#node-red #minecraft sincronizar flujos', 'text');
+  const snapshot = await adapter.getInitialSnapshot();
+
+  const filterTags = buildDynamicIdeaFilterTags(
+    snapshot.ideas,
+    snapshot.projects.map((p) => p.name)
+  );
+  assert.ok(filterTags.includes('node-red'));
+  assert.ok(filterTags.includes('minecraft'));
+  assert.ok(!filterTags.includes('inbox'));
 });
 
 test('buildIdeaFrontmatterPreview generates valid YAML frontmatter block', () => {
@@ -106,7 +139,7 @@ test('filterProjects filters by environment, stack, and search query', async () 
   assert.equal(formatTokenCompact(1250000), '1.25M');
 });
 
-test('MockDataAdapter enforces safe client restart lock and batch inbox triage', async () => {
+test('MockDataAdapter enforces safe client restart lock, batch triage, logs, and undo', async () => {
   const adapter = new MockDataAdapter();
   const locked = await adapter.safeRestartClient();
   assert.equal(locked.ok, false);
@@ -114,6 +147,21 @@ test('MockDataAdapter enforces safe client restart lock and batch inbox triage',
   await adapter.setSimulatedActiveAgents(0);
   const unlocked = await adapter.safeRestartClient();
   assert.equal(unlocked.ok, true);
+
+  const snapshot = await adapter.getInitialSnapshot();
+  const firstService = snapshot.services[0];
+  const logsRes = await adapter.getServiceLogs(firstService.id, 80);
+  assert.equal(logsRes.serviceId, firstService.id);
+  assert.ok(Array.isArray(logsRes.lines));
+
+  const created = await adapter.addIdea('#node-red probar undo', 'text');
+  const undoRes = await adapter.executeUndo({
+    action: 'delete_idea',
+    ideaId: created.id,
+  });
+  assert.equal(undoRes.ok, true);
+  const afterUndo = await adapter.getInitialSnapshot();
+  assert.ok(!afterUndo.ideas.some((n) => n.id === created.id));
 
   const triaged = await adapter.batchTriageInbox();
   assert.equal(triaged.movedCount, 2);

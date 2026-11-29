@@ -6,7 +6,6 @@ import {
   Play,
   Search,
   Terminal,
-  X,
 } from 'lucide-react';
 import type {
   ProjectActionType,
@@ -17,6 +16,7 @@ import {
   filterProjects,
   type ProjectEnvFilter,
 } from '../../utils/projectFilter';
+import { TextInput } from '../../components/ui/TextInput';
 
 interface ProjectsTabProps {
   projects: ProjectEntry[];
@@ -208,29 +208,19 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
           </div>
 
           {/* Search Input */}
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-3.5 h-3.5 text-[var(--nd-fg-subtle)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="flex-1 max-w-md">
             <label htmlFor="project-search-input" className="sr-only">
               Buscar proyecto por nombre, rama o tecnología
             </label>
-            <input
+            <TextInput
               id="project-search-input"
-              type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Buscar proyecto, branch o ruta..."
-              className="w-full h-9 pl-8 pr-8 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+              leftIcon={<Search className="w-3.5 h-3.5" />}
+              clearable
+              onClear={() => setQuery('')}
             />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery('')}
-                aria-label="Limpiar búsqueda"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--nd-fg-subtle)] hover:text-[var(--nd-fg)] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
           </div>
         </div>
 

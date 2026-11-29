@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { DailyTokenPoint } from '../../types/nodedeck';
 import { formatTokenCompact } from '../../utils/projectFilter';
 
@@ -6,7 +6,7 @@ interface DotAreaChartProps {
   data: DailyTokenPoint[];
 }
 
-export function DotAreaChart({ data }: DotAreaChartProps) {
+export const DotAreaChart = memo(function DotAreaChart({ data }: DotAreaChartProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const width = 280;
@@ -132,4 +132,4 @@ export function DotAreaChart({ data }: DotAreaChartProps) {
       </svg>
     </div>
   );
-}
+});

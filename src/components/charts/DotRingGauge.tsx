@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { motion } from 'motion/react';
 
 interface DotRingGaugeProps {
@@ -9,7 +10,7 @@ interface DotRingGaugeProps {
   centerSublabel: string;
 }
 
-export function DotRingGauge({
+export const DotRingGauge = memo(function DotRingGauge({
   value,
   target,
   size = 112,
@@ -100,4 +101,4 @@ export function DotRingGauge({
       </div>
     </div>
   );
-}
+});

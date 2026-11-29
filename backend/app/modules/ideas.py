@@ -120,11 +120,15 @@ class IdeasEngine:
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M")
         status = "inbox" if tags == ["inbox"] else "categorized"
 
+        obsidian_synced = self._append_to_obsidian_daily(
+            tags=tags, content=clean_text
+        )
+
         await self.db.execute(
             """
             INSERT INTO ideas
-                (id, content, raw_text, target_file, matched_rule, status, source, triaged_by_batch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                (id, content, raw_text, target_file, matched_rule, status, source, triaged_by_batch, obsidian_synced, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 idea_id,
@@ -134,6 +138,7 @@ class IdeasEngine:
                 matched_rule,
                 status,
                 safe_source,
+                1 if obsidian_synced else 0,
                 created_at,
             ),
         )
@@ -143,8 +148,6 @@ class IdeasEngine:
                 "INSERT OR IGNORE INTO idea_tags (idea_id, tag) VALUES (?, ?)",
                 (idea_id, tag),
             )
-
-        self._append_to_obsidian_daily(tags=tags, content=clean_text)
 
         note = {
             "id": idea_id,
@@ -157,15 +160,19 @@ class IdeasEngine:
             "createdAt": created_at,
             "source": safe_source,
             "triagedByBatch": False,
+            "obsidianSynced": obsidian_synced,
         }
 
-        await self.event_bus.publish("idea_added", {"ideas": await self.get_ideas(limit=100)})
+        await self.event_bus.publish(
+            "idea_added",
+            {"idea": note, "ideas": await self.get_ideas(limit=100)},
+        )
         return note
 
-    def _append_to_obsidian_daily(self, *, tags: list[str], content: str) -> None:
+    def _append_to_obsidian_daily(self, *, tags: list[str], content: str) -> bool:
         daily_dir = self.settings.obsidian_daily_dir
         if daily_dir is None or not daily_dir.exists() or not daily_dir.is_dir():
-            return
+            return False
 
         today_file = daily_dir / f"{datetime.now().strftime('%Y-%m-%d')}.md"
         tag_prefix = " ".join(f"#{tag}" for tag in tags)
@@ -173,9 +180,10 @@ class IdeasEngine:
         try:
             with today_file.open("a", encoding="utf-8") as handle:
                 handle.write(line)
+            return True
         except OSError:
             # Append-only mirror must never break primary SQLite capture.
-            pass
+            return False
 
     async def get_ideas(
         self,
@@ -237,6 +245,7 @@ class IdeasEngine:
                 "createdAt": str(row["created_at"]),
                 "source": str(row["source"]),
                 "triagedByBatch": bool(row["triaged_by_batch"]),
+                "obsidianSynced": bool(row.get("obsidian_synced", 0)),
             }
             for row in rows
         ]
@@ -244,7 +253,10 @@ class IdeasEngine:
     async def delete_idea(self, idea_id: str) -> list[dict[str, Any]]:
         await self.db.execute("DELETE FROM ideas WHERE id = ?", (idea_id,))
         remaining = await self.get_ideas(limit=100)
-        await self.event_bus.publish("idea_added", {"ideas": remaining})
+        await self.event_bus.publish(
+            "idea_deleted",
+            {"ideaId": idea_id, "ideas": remaining},
+        )
         return remaining
 
     async def batch_triage_inbox(self) -> dict[str, Any]:

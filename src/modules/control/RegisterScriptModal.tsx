@@ -6,6 +6,8 @@ import {
   buildManifestSnippet,
   validateScriptDraft,
 } from '../../utils/manifestBuilder';
+import { Checkbox } from '../../components/ui/Checkbox';
+import { TextInput } from '../../components/ui/TextInput';
 
 interface RegisterScriptModalProps {
   open: boolean;
@@ -131,15 +133,13 @@ export function RegisterScriptModal({
                   >
                     Nombre del servicio
                   </label>
-                  <input
+                  <TextInput
                     id="script-name-input"
-                    type="text"
                     value={draft.name}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, name: e.target.value }))
                     }
                     placeholder="Ej. Packwiz Auto Sync"
-                    className="w-full h-9 px-3 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
                   />
                   {errors.name && (
                     <p className="mt-1 text-[11px] text-[var(--nd-err)]">
@@ -155,15 +155,14 @@ export function RegisterScriptModal({
                   >
                     Comando
                   </label>
-                  <input
+                  <TextInput
                     id="script-cmd-input"
-                    type="text"
+                    mono
                     value={draft.command}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, command: e.target.value }))
                     }
                     placeholder="python sync.py --watch"
-                    className="w-full h-9 px-3 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] font-mono text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
                   />
                   {errors.command && (
                     <p className="mt-1 text-[11px] text-[var(--nd-err)]">
@@ -179,15 +178,14 @@ export function RegisterScriptModal({
                   >
                     Directorio (cwd)
                   </label>
-                  <input
+                  <TextInput
                     id="script-cwd-input"
-                    type="text"
+                    mono
                     value={draft.cwd}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, cwd: e.target.value }))
                     }
                     placeholder="C:\Dev\Development\mi-script"
-                    className="w-full h-9 px-3 rounded-lg border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] font-mono text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
                   />
                   {errors.cwd && (
                     <p className="mt-1 text-[11px] text-[var(--nd-err)]">
@@ -196,22 +194,14 @@ export function RegisterScriptModal({
                   )}
                 </div>
 
-                <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer">
-                  <span className="text-xs text-[var(--nd-fg)]">
-                    Iniciar al abrir NodeDeck (autoStart)
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={draft.autoStart}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        autoStart: e.target.checked,
-                      }))
-                    }
-                    className="w-4 h-4 accent-[var(--nd-accent)] cursor-pointer"
-                  />
-                </label>
+                <Checkbox
+                  id="script-autostart-checkbox"
+                  checked={draft.autoStart}
+                  onChange={(checked) =>
+                    setDraft((prev) => ({ ...prev, autoStart: checked }))
+                  }
+                  label="Iniciar al abrir NodeDeck (autoStart)"
+                />
               </div>
 
               {/* Right manifest preview */}

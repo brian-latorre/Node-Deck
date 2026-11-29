@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { HourlyVelocityPoint } from '../../types/nodedeck';
 import { formatTokenCompact } from '../../utils/projectFilter';
 
@@ -6,7 +6,7 @@ interface DotVelocityBarsProps {
   data: HourlyVelocityPoint[];
 }
 
-export function DotVelocityBars({ data }: DotVelocityBarsProps) {
+export const DotVelocityBars = memo(function DotVelocityBars({ data }: DotVelocityBarsProps) {
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
 
   const width = 280;
@@ -116,4 +116,4 @@ export function DotVelocityBars({ data }: DotVelocityBarsProps) {
       </svg>
     </div>
   );
-}
+});

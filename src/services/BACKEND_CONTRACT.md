@@ -1,26 +1,36 @@
-# NodeDeck Phase 2 Backend Contract (FastAPI + WebSocket)
+# NodeDeck Backend Contract (FastAPI + WebSocket + FastMCP)
 
 Base HTTP URL: `http://127.0.0.1:8765`  
-Base WebSocket URL: `ws://127.0.0.1:8765/ws`
+Base WebSocket URL: `ws://127.0.0.1:8765/ws`  
+MCP SSE / Streamable Endpoint: `http://127.0.0.1:8765/mcp`
 
 All response shapes mirror the strict TypeScript interfaces in `src/types/nodedeck.ts`.
 
 ---
 
-## 1. Health & Snapshot
+## 1. Health, Approvals, Undo & Snapshot
 
 ### `GET /api/health`
 Used by `probeLocalBackendHealth()` to switch from `MockDataAdapter` to `LocalBackendAdapter`.
 ```json
 {
   "status": "ok",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mode": "local"
 }
 ```
 
-### `GET /api/approvals` & `POST /api/approvals/{approval_id}/resolve`
-Lists or resolves Level 2 agent approval requests (`{ "approved": true | false }`).
+### `GET /api/approvals`
+Returns currently active Level 2 `PendingApproval[]` requests awaiting explicit user confirmation.
+
+### `POST /api/approvals/{approval_id}/resolve`
+Resolves a pending Level 2 agent approval request (`{ "approved": true | false }`).  
+Response: `{ "approvalId": "...", "approved": true, "status": "approved" | "rejected" | "expired" }`.
+
+### `POST /api/actions/undo`
+Executes an allowlisted reversible undo action from a Level 1 `agent_action_toast` (`stop_service`, `start_service`, `delete_service`, `delete_idea`).  
+Request body: `{ "action": "delete_idea", "params": { "idea_id": "idea-..." } }`  
+Response: `ActionResult` (`{ "ok": true, "message": "..." }`).
 
 ### `GET /api/snapshot`
 Returns a full `NodeDeckSnapshot` object containing:
@@ -51,6 +61,10 @@ Response: `IdleGuardState` (`{ "armed": true, "timeoutSeconds": 60 }`).
 ### `POST /api/services/{service_id}/{action}`
 Path params: `action` in `start | stop | restart`.  
 Response: Updated `ServiceItem` including latest `pid`, `status`, `cpuPercent`, `ramMb`, and `logs`.
+
+### `GET /api/services/{service_id}/logs?lines=80`
+Returns the latest ring-buffer log lines (`1..80`, default `30`) for the given service without reading unbounded files.  
+Response: `{ "serviceId": "...", "status": "RUNNING", "lines": ["..."] }`.
 
 ### `POST /api/services`
 Appends a user/agent script to `nodedeck.manifest.json` and optionally starts it.
@@ -86,22 +100,26 @@ Checks live `activeAgentsCount`. If `> 0`, refuses restart and returns `{ "ok": 
 
 ### `POST /api/projects/{project_id}/action`
 Request body: `{ "action": "open-folder" | "terminal" | "ide" | "run-dev" }`  
+Uses safe argument arrays and `cwd` confinement inside `SCAN_ROOTS` (handles Windows paths with spaces like `C:\Dev\Desarrollo con Inteligencia Artificial` without shell interpolation).  
 Response: `ActionResult` (`{ "ok": true, "message": "..." }`).
 
 ---
 
-## 6. Ideas (Zero-Token Capture & Batch Triage)
+## 6. Ideas (SQLite Multi-Tag Store & Optional Obsidian Mirror)
+
+Ideas are persisted in local SQLite (`backend/data/nodedeck.db`, tables `ideas` + `idea_tags`) with dynamic multi-tag classification (zero static 5-file assumption). When `OBSIDIAN_DAILY_DIR` is configured in `backend/.env`, each captured idea is also mirrored append-only to `YYYY-MM-DD.md` and marked with `obsidianSynced: true`.
 
 ### `POST /api/ideas`
-Request body: `{ "text": "#mc ...", "source": "text" | "voice" }`  
-Appends entry with YAML frontmatter to the routed Markdown file (`minecraft.md`, `web.md`, `nodedeck.md`, `career.md`, or `inbox.md`).  
-Response: Created `IdeaNote`.
+Request body: `{ "text": "#node-red #minecraft ...", "source": "text" | "voice" }`  
+Extracts all `#tags` and matches discovered project slugs deterministically (`0 tokens`), storing rows in `ideas` + `idea_tags` and optionally appending to Obsidian daily notes.  
+Response: Created `IdeaNote` (includes `tags: string[]`, `status: "inbox" | "categorized"`, and `obsidianSynced: boolean`).
 
 ### `DELETE /api/ideas/{idea_id}`
+Deletes the note and its `idea_tags` rows in SQLite and emits `idea_deleted`.  
 Response: Remaining `IdeaNote[]`.
 
 ### `POST /api/ideas/batch-triage`
-Sends all `inbox.md` items in one batch classification pass and moves them into their target files.  
+Classifies all `status = "inbox"` rows in one batch pass and updates `idea_tags` + `target_file`.  
 Response: `{ "updatedIdeas": IdeaNote[], "movedCount": number }`.
 
 ---
@@ -132,4 +150,18 @@ Server pushes JSON frames matching `WsEventEnvelope`:
   }
 }
 ```
-Supported `type` values: `snapshot`, `service_updated`, `agent_tick`, `telemetry_updated`, `idea_added`.
+
+Supported `type` values and payloads:
+- `snapshot` -> full `NodeDeckSnapshot` (sent on initial connect and requested on reconnect via `GET /api/snapshot`)
+- `service_updated` -> `{ "services": ServiceItem[] }`
+- `agent_tick` -> `{ "agents": AgentOrchestrationState }`
+- `telemetry_updated` -> `{ "telemetry": LocalTelemetry }`
+- `idea_added` -> `{ "idea": IdeaNote, "ideas": IdeaNote[] }`
+- `idea_deleted` -> `{ "ideaId": string, "ideas": IdeaNote[] }`
+- `approval_requested` -> `{ "approval": PendingApproval }`
+- `approval_resolved` -> `{ "approvalId": string, "approved": boolean, "status": "approved" | "rejected" | "expired" }`
+- `mcp_updated` -> `{ "mcpServers": McpServer[] }`
+- `career_updated` -> `{ "careerTracks": CareerTrack[], "activeCareerTrackId": string }`
+- `idle_guard_updated` -> `{ "idleGuard": IdleGuardState }`
+- `agent_action_toast` -> `{ "action": string, "summary": string, "actor": "agent" | "user", "undoable": boolean, "undoPayload"?: Record<string, unknown> }`
+

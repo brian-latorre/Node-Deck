@@ -12,10 +12,12 @@ import type {
   ProjectActionType,
   RegisterScriptPayload,
   ServiceItem,
+  ServiceLogsResponse,
   WsEventEnvelope,
 } from '../types/nodedeck';
 import {
   classifyInboxForBatchTriage,
+  normalizeTagSlug,
   routeIdeaLocally,
 } from '../utils/ideaRouter';
 import { slugifyScriptId } from '../utils/manifestBuilder';
@@ -70,6 +72,45 @@ export class MockDataAdapter implements INodeDeckAdapter {
     };
   }
 
+  async executeUndo(undoPayload: Record<string, unknown>): Promise<ActionResult> {
+    const action = String(undoPayload.action ?? '');
+    const params =
+      typeof undoPayload.params === 'object' && undoPayload.params !== null
+        ? (undoPayload.params as Record<string, unknown>)
+        : undoPayload;
+    const ideaId =
+      typeof params.idea_id === 'string'
+        ? params.idea_id
+        : typeof params.ideaId === 'string'
+          ? params.ideaId
+          : null;
+    const serviceId =
+      typeof params.service_id === 'string'
+        ? params.service_id
+        : typeof params.serviceId === 'string'
+          ? params.serviceId
+          : null;
+
+    if (action === 'delete_idea' && ideaId) {
+      await this.deleteIdea(ideaId);
+      return { ok: true, message: 'Idea revertida en Mock Mode.' };
+    }
+    if ((action === 'stop_service' || action === 'start_service') && serviceId) {
+      await this.controlService(
+        serviceId,
+        action === 'stop_service' ? 'stop' : 'start'
+      );
+      return { ok: true, message: 'Cambio de servicio revertido.' };
+    }
+    if (action === 'delete_service' && serviceId) {
+      this.state.services = this.state.services.filter(
+        (svc) => svc.id !== serviceId
+      );
+      return { ok: true, message: 'Script registrado eliminado.' };
+    }
+    return { ok: false, message: 'Acción de deshacer no soportada.' };
+  }
+
   async toggleIdleGuard(): Promise<IdleGuardState> {
     this.state.idleGuard = {
       ...this.state.idleGuard,
@@ -115,6 +156,21 @@ export class MockDataAdapter implements INodeDeckAdapter {
     }
 
     return deepClone(target);
+  }
+
+  async getServiceLogs(
+    serviceId: string,
+    lines = 80
+  ): Promise<ServiceLogsResponse> {
+    const target = this.state.services.find((svc) => svc.id === serviceId);
+    if (!target) {
+      throw new Error(`Servicio no encontrado: ${serviceId}`);
+    }
+    return {
+      serviceId: target.id,
+      status: target.status,
+      lines: target.logs.slice(-Math.max(1, lines)),
+    };
   }
 
   async registerScript(payload: RegisterScriptPayload): Promise<ServiceItem> {
@@ -408,7 +464,8 @@ export class MockDataAdapter implements INodeDeckAdapter {
   }
 
   async addIdea(text: string, source: 'text' | 'voice'): Promise<IdeaNote> {
-    const routed = routeIdeaLocally(text);
+    const projectSlugs = this.state.projects.map((p) => normalizeTagSlug(p.name));
+    const routed = routeIdeaLocally(text, projectSlugs);
     const note: IdeaNote = {
       id: `idea-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       rawText: text.trim(),
@@ -416,8 +473,10 @@ export class MockDataAdapter implements INodeDeckAdapter {
       targetFile: routed.targetFile,
       matchedRule: routed.matchedRule,
       tags: routed.tags,
+      status: routed.targetFile === 'inbox.md' ? 'inbox' : 'categorized',
       createdAt: nowDateTimeLabel(),
       source,
+      obsidianSynced: false,
     };
     this.state.ideas = [note, ...this.state.ideas];
     return deepClone(note);
@@ -529,7 +588,7 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         ...init,
@@ -540,9 +599,30 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
         signal: controller.signal,
       });
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        let detail = `Error del backend (HTTP ${response.status})`;
+        try {
+          const errBody = (await response.json()) as {
+            detail?: string | Array<{ msg?: string }>;
+            message?: string;
+          };
+          if (typeof errBody.detail === 'string' && errBody.detail.trim()) {
+            detail = errBody.detail.trim();
+          } else if (Array.isArray(errBody.detail) && errBody.detail[0]?.msg) {
+            detail = errBody.detail[0].msg;
+          } else if (typeof errBody.message === 'string' && errBody.message.trim()) {
+            detail = errBody.message.trim();
+          }
+        } catch {
+          // Keep HTTP status fallback message
+        }
+        throw new Error(detail);
       }
       return (await response.json()) as T;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Tiempo de espera agotado al conectar con 127.0.0.1:8765.');
+      }
+      throw err;
     } finally {
       clearTimeout(timeout);
     }
@@ -552,13 +632,62 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     return this.requestJson<NodeDeckSnapshot>('/api/snapshot');
   }
 
-  subscribeEvents(onEvent: (envelope: WsEventEnvelope) => void): () => void {
-    let closed = false;
+  subscribeEvents(
+    onEvent: (envelope: WsEventEnvelope) => void,
+    onConnectionChange?: (connected: boolean) => void
+  ): () => void {
+    let disposed = false;
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(this.wsUrl);
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
+    let hasConnectedOnce = false;
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      const delayMs = Math.min(10000, 1000 * Math.pow(2, retryAttempt));
+      retryAttempt += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delayMs);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        ws = new WebSocket(this.wsUrl);
+      } catch {
+        onConnectionChange?.(false);
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        if (disposed) return;
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
+        retryAttempt = 0;
+        onConnectionChange?.(true);
+
+        if (isReconnect) {
+          void this.getInitialSnapshot()
+            .then((fresh) => {
+              if (!disposed) {
+                onEvent({
+                  type: 'snapshot',
+                  timestamp: new Date().toISOString(),
+                  payload: fresh,
+                });
+              }
+            })
+            .catch(() => {
+              // Initial WS snapshot frame will still arrive from server
+            });
+        }
+      };
+
       ws.onmessage = (event: MessageEvent<string>) => {
-        if (closed) return;
+        if (disposed) return;
         try {
           const parsed = JSON.parse(event.data) as WsEventEnvelope;
           if (parsed && typeof parsed.type === 'string') {
@@ -568,12 +697,26 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
           // Ignore malformed WS frame
         }
       };
-    } catch {
-      return () => {};
-    }
+
+      ws.onerror = () => {
+        // Let onclose drive exponential backoff cleanly
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        onConnectionChange?.(false);
+        scheduleReconnect();
+      };
+    };
+
+    connect();
 
     return () => {
-      closed = true;
+      disposed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       try {
         ws?.close();
       } catch {
@@ -586,19 +729,27 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     approvalId: string,
     approved: boolean
   ): Promise<ActionResult> {
-    const res = await this.requestJson<{ status: string; approved: boolean }>(
-      `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ approved }),
-      }
-    );
+    const res = await this.requestJson<{
+      approvalId?: string;
+      status: string;
+      approved: boolean;
+    }>(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    });
     return {
       ok: true,
       message: res.approved
         ? 'Acción de agente aprobada.'
         : 'Acción de agente rechazada.',
     };
+  }
+
+  async executeUndo(undoPayload: Record<string, unknown>): Promise<ActionResult> {
+    return this.requestJson<ActionResult>('/api/actions/undo', {
+      method: 'POST',
+      body: JSON.stringify(undoPayload),
+    });
   }
 
   async toggleIdleGuard(): Promise<IdleGuardState> {
@@ -614,6 +765,16 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     return this.requestJson<ServiceItem>(
       `/api/services/${encodeURIComponent(serviceId)}/${action}`,
       { method: 'POST' }
+    );
+  }
+
+  async getServiceLogs(
+    serviceId: string,
+    lines = 80
+  ): Promise<ServiceLogsResponse> {
+    const clamped = Math.max(1, Math.min(80, Math.floor(lines)));
+    return this.requestJson<ServiceLogsResponse>(
+      `/api/services/${encodeURIComponent(serviceId)}/logs?lines=${clamped}`
     );
   }
 
@@ -746,9 +907,14 @@ export function canProbeLocalhostSafely(): boolean {
   const host = window.location.hostname;
   const isLocalHost = host === '127.0.0.1' || host === 'localhost';
   const isPyWebView = Boolean(window.pywebview?.api);
-  // Only auto-probe localhost when running inside pywebview or directly on localhost HTTP.
-  // In HTTPS preview iframes, auto-probing http://127.0.0.1 causes mixed-content/console errors.
-  return isPyWebView || (isLocalHost && window.location.protocol === 'http:' && window.location.port === '8765');
+  // Auto-probe localhost inside pywebview, local Vite dev (:5173), or backend-served UI (:8765).
+  // Skip auto-probe on HTTPS preview iframes or port 3000 preview container to keep console clean.
+  return (
+    isPyWebView ||
+    (isLocalHost &&
+      window.location.protocol === 'http:' &&
+      (window.location.port === '8765' || window.location.port === '5173'))
+  );
 }
 
 export async function probeLocalBackendHealth(

@@ -40,6 +40,11 @@ class ResolveApprovalBody(BaseModel):
     approved: bool
 
 
+class UndoActionBody(BaseModel):
+    action: Literal["stop_service", "start_service", "delete_service", "delete_idea"]
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 def _runtime(request: Request) -> Any:
     return request.app.state.runtime
 
@@ -60,6 +65,13 @@ def build_api_router() -> APIRouter:
     async def get_snapshot(request: Request) -> dict[str, Any]:
         rt = _runtime(request)
         return await rt.command_bus.execute("get_snapshot", {}, actor="ui")
+
+    # ---- Desktop Window Wake (Single-Instance Guard) ----
+    @router.post("/window/focus")
+    async def focus_desktop_window(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        focused = rt.focus_window()
+        return {"ok": True, "focused": focused}
 
     # ---- System / Shutdown Guard ----
     @router.post("/system/idle-guard/toggle")
@@ -336,5 +348,20 @@ def build_api_router() -> APIRouter:
                 detail=f"Aprobación pendiente no encontrada o expirada: {approval_id}",
             )
         return resolved
+
+    # ---- Level 1 Undo Execution ----
+    @router.post("/actions/undo")
+    async def execute_undo_action(
+        request: Request,
+        body: UndoActionBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            await rt.command_bus.execute(body.action, body.params, actor="ui")
+            return {"ok": True, "message": "Acción revertida."}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return router

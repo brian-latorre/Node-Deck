@@ -27,17 +27,28 @@ import { WindowTitleBar } from './components/layout/WindowTitleBar';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { ToastStack } from './components/layout/ToastStack';
 import { ApprovalBanner } from './components/layout/ApprovalBanner';
+import { TabErrorBoundary } from './components/layout/TabErrorBoundary';
 import { CareerRadarStrip } from './modules/career/CareerRadarStrip';
 import { ControlTab } from './modules/control/ControlTab';
 import { ProjectsTab } from './modules/projects/ProjectsTab';
 import { AgentsTab } from './modules/agents/AgentsTab';
 import { IdeasTab } from './modules/ideas/IdeasTab';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+
+import { isInboxIdea } from './utils/ideaRouter';
 
 const THEME_STORAGE_KEY = 'nodedeck.theme';
 
 function loadInitialTheme(): ThemeMode {
   const saved = safeGetStorage(THEME_STORAGE_KEY);
   return saved === 'light' ? 'light' : 'dark';
+}
+
+function formatErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return fallback;
 }
 
 export default function App() {
@@ -54,15 +65,45 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [isSimulatingAgents, setIsSimulatingAgents] = useState(false);
+  const [ideaFocusSignal, setIdeaFocusSignal] = useState(0);
   const stopSimulationRef = useRef<(() => void) | null>(null);
 
+  const handleFocusIdeasCapture = useCallback(() => {
+    setIdeaFocusSignal((prev) => prev + 1);
+  }, []);
+
+  useKeyboardShortcuts({
+    onSelectTab: setActiveTab,
+    onFocusIdeasCapture: handleFocusIdeasCapture,
+  });
+
   const pushToast = useCallback(
-    (tone: ToastMessage['tone'], message: string) => {
+    (
+      tone: ToastMessage['tone'],
+      message: string,
+      options?: {
+        actor?: 'agent' | 'user';
+        action?: string;
+        undoable?: boolean;
+        undoPayload?: Record<string, unknown>;
+        durationMs?: number;
+      }
+    ) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-1), { id, tone, message }]);
+      const nextToast: ToastMessage = {
+        id,
+        tone,
+        message,
+        actor: options?.actor,
+        action: options?.action,
+        undoable: options?.undoable,
+        undoPayload: options?.undoPayload,
+      };
+      setToasts((prev) => [...prev.slice(-2), nextToast]);
+      const ttl = options?.durationMs ?? (options?.undoable ? 6500 : 3800);
       setTimeout(() => {
         setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 3600);
+      }, ttl);
     },
     []
   );
@@ -107,6 +148,7 @@ export default function App() {
         if (!active) return;
         setAdapter(chosenAdapter);
         setSnapshot(data);
+        setPendingApprovals(data.pendingApprovals ?? []);
         setConnection((prev) => ({
           ...prev,
           mode: isLocal ? 'local' : 'mock',
@@ -121,6 +163,7 @@ export default function App() {
         if (!active) return;
         setAdapter(mockAdapterRef.current);
         setSnapshot(fallbackData);
+        setPendingApprovals(fallbackData.pendingApprovals ?? []);
       }
     }
 
@@ -147,16 +190,47 @@ export default function App() {
         setSnapshot((prev) =>
           prev ? { ...prev, services: payload.services ?? prev.services } : prev
         );
+      } else if (type === 'telemetry_updated' && payload.telemetry) {
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, telemetry: payload.telemetry ?? prev.telemetry }
+            : prev
+        );
       } else if (type === 'mcp_updated' && payload.mcpServers) {
         setSnapshot((prev) =>
           prev
             ? { ...prev, mcpServers: payload.mcpServers ?? prev.mcpServers }
             : prev
         );
-      } else if (type === 'idea_added' && payload.ideas) {
-        setSnapshot((prev) =>
-          prev ? { ...prev, ideas: payload.ideas ?? prev.ideas } : prev
-        );
+      } else if (type === 'idea_added') {
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          if (payload.ideas) {
+            return { ...prev, ideas: payload.ideas };
+          }
+          if (payload.idea) {
+            const added = payload.idea;
+            return {
+              ...prev,
+              ideas: [added, ...prev.ideas.filter((n) => n.id !== added.id)],
+            };
+          }
+          return prev;
+        });
+      } else if (type === 'idea_deleted') {
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          if (payload.ideas) {
+            return { ...prev, ideas: payload.ideas };
+          }
+          if (payload.ideaId) {
+            return {
+              ...prev,
+              ideas: prev.ideas.filter((n) => n.id !== payload.ideaId),
+            };
+          }
+          return prev;
+        });
       } else if (type === 'career_updated' && payload.careerTracks) {
         setSnapshot((prev) =>
           prev
@@ -184,25 +258,87 @@ export default function App() {
           nextApproval,
           ...prev.filter((item) => item.id !== nextApproval.id),
         ]);
-      } else if (type === 'approval_resolved' && payload.id) {
-        setPendingApprovals((prev) =>
-          prev.filter((item) => item.id !== payload.id)
-        );
+      } else if (type === 'approval_resolved') {
+        const resolvedId = payload.approvalId ?? payload.id;
+        if (resolvedId) {
+          setPendingApprovals((prev) =>
+            prev.filter((item) => item.id !== resolvedId)
+          );
+        }
+        if (payload.status === 'expired') {
+          pushToast('warn', 'Solicitud expirada (rechazada automáticamente).');
+        }
+      } else if (type === 'agent_action_toast' && payload.summary) {
+        const actor = payload.actor === 'agent' ? 'agent' : 'user';
+        if (actor === 'agent' || payload.undoable) {
+          pushToast('info', payload.summary, {
+            actor,
+            action: payload.action,
+            undoable: Boolean(payload.undoable && payload.undoPayload),
+            undoPayload: payload.undoPayload,
+            durationMs: 6500,
+          });
+        }
       }
     };
 
-    return adapter.subscribeEvents(handleEvent);
-  }, [adapter]);
+    const handleConnectionChange = (isConnected: boolean) => {
+      setConnection((prev) => ({
+        ...prev,
+        connected: isConnected,
+        lastCheckedAt: new Date().toLocaleTimeString('es-PE', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+      }));
+    };
+
+    return adapter.subscribeEvents(handleEvent, handleConnectionChange);
+  }, [adapter, pushToast]);
 
   const handleResolveApproval = useCallback(
     async (approvalId: string, approved: boolean) => {
-      const res = await adapter.resolveApproval(approvalId, approved);
+      try {
+        const res = await adapter.resolveApproval(approvalId, approved);
+        setPendingApprovals((prev) =>
+          prev.filter((item) => item.id !== approvalId)
+        );
+        pushToast(approved ? 'success' : 'warn', res.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo resolver la solicitud.')
+        );
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleExpireApproval = useCallback(
+    (approvalId: string) => {
       setPendingApprovals((prev) =>
         prev.filter((item) => item.id !== approvalId)
       );
-      pushToast(approved ? 'success' : 'warn', res.message);
+      pushToast('warn', 'Expirada (rechazada).');
     },
-    [adapter, pushToast]
+    [pushToast]
+  );
+
+  const handleUndoToast = useCallback(
+    async (toast: ToastMessage) => {
+      if (!toast.undoPayload) return;
+      try {
+        const res = await adapter.executeUndo(toast.undoPayload);
+        dismissToast(toast.id);
+        pushToast(res.ok ? 'success' : 'warn', res.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo deshacer la acción.')
+        );
+      }
+    },
+    [adapter, dismissToast, pushToast]
   );
 
   const handleReconnect = useCallback(async () => {
@@ -223,6 +359,7 @@ export default function App() {
         const fresh = await localAdapter.getInitialSnapshot();
         setAdapter(localAdapter);
         setSnapshot(fresh);
+        setPendingApprovals(fresh.pendingApprovals ?? []);
         setConnection((prev) => ({
           ...prev,
           mode: 'local',
@@ -232,8 +369,14 @@ export default function App() {
         }));
         pushToast('success', 'Conectado al backend local en 127.0.0.1:8765.');
         return;
-      } catch {
-        // Fall back cleanly to mock mode
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(
+            err,
+            'Error al cargar estado inicial desde 127.0.0.1:8765.'
+          )
+        );
       }
     }
 
@@ -252,14 +395,21 @@ export default function App() {
   }, [pushToast]);
 
   const handleToggleIdleGuard = useCallback(async () => {
-    const next = await adapter.toggleIdleGuard();
-    setSnapshot((prev) => (prev ? { ...prev, idleGuard: next } : prev));
-    pushToast(
-      next.armed ? 'warn' : 'info',
-      next.armed
-        ? `Guardia armada: apagará tras ${next.timeoutSeconds}s sin actividad.`
-        : 'Guardia de inactividad desactivada.'
-    );
+    try {
+      const next = await adapter.toggleIdleGuard();
+      setSnapshot((prev) => (prev ? { ...prev, idleGuard: next } : prev));
+      pushToast(
+        next.armed ? 'warn' : 'info',
+        next.armed
+          ? `Guardia armada: apagará tras ${next.timeoutSeconds}s sin actividad.`
+          : 'Guardia de inactividad desactivada.'
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo cambiar la guardia de apagado.')
+      );
+    }
   }, [adapter, pushToast]);
 
   const handleWindowAction = useCallback(
@@ -272,91 +422,156 @@ export default function App() {
 
   const handleControlService = useCallback(
     async (serviceId: string, action: 'start' | 'stop' | 'restart') => {
-      const updated = await adapter.controlService(serviceId, action);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              services: prev.services.map((s) =>
-                s.id === updated.id ? updated : s
-              ),
-            }
-          : prev
-      );
-      const verb =
-        action === 'start'
-          ? 'iniciado'
-          : action === 'stop'
-            ? 'detenido'
-            : 'reiniciado';
-      pushToast('success', `${updated.name} ${verb}.`);
+      try {
+        const updated = await adapter.controlService(serviceId, action);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                services: prev.services.map((s) =>
+                  s.id === updated.id ? updated : s
+                ),
+              }
+            : prev
+        );
+        const verb =
+          action === 'start'
+            ? 'iniciado'
+            : action === 'stop'
+              ? 'detenido'
+              : 'reiniciado';
+        pushToast('success', `${updated.name} ${verb}.`);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo ejecutar el control del servicio.')
+        );
+      }
     },
     [adapter, pushToast]
   );
 
+  const handleFetchServiceLogs = useCallback(
+    async (serviceId: string, lines = 80) => {
+      return adapter.getServiceLogs(serviceId, lines);
+    },
+    [adapter]
+  );
+
   const handleRegisterScript = useCallback(
     async (payload: RegisterScriptPayload) => {
-      const created = await adapter.registerScript(payload);
-      setSnapshot((prev) =>
-        prev ? { ...prev, services: [created, ...prev.services] } : prev
-      );
-      pushToast(
-        'success',
-        `${created.name} agregado al panel y al manifiesto.`
-      );
+      try {
+        const created = await adapter.registerScript(payload);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                services: [
+                  created,
+                  ...prev.services.filter((s) => s.id !== created.id),
+                ],
+              }
+            : prev
+        );
+        pushToast(
+          'success',
+          `${created.name} agregado al panel y al manifiesto.`
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo registrar el script.')
+        );
+        throw err;
+      }
     },
     [adapter, pushToast]
   );
 
   const handleToggleMcpServer = useCallback(
     async (serverId: string) => {
-      const servers = await adapter.toggleMcpServer(serverId);
-      setSnapshot((prev) => (prev ? { ...prev, mcpServers: servers } : prev));
+      try {
+        const servers = await adapter.toggleMcpServer(serverId);
+        setSnapshot((prev) => (prev ? { ...prev, mcpServers: servers } : prev));
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo actualizar el servidor MCP.')
+        );
+      }
     },
-    [adapter]
+    [adapter, pushToast]
   );
 
   const handleApplyMcpProfile = useCallback(
     async (profileId: McpProfileId) => {
-      const servers = await adapter.applyMcpProfile(profileId);
-      setSnapshot((prev) => (prev ? { ...prev, mcpServers: servers } : prev));
-      const label =
-        snapshot?.mcpProfiles.find((p) => p.id === profileId)?.label ??
-        profileId;
-      pushToast('info', `Perfil MCP "${label}" aplicado.`);
+      try {
+        const servers = await adapter.applyMcpProfile(profileId);
+        setSnapshot((prev) => (prev ? { ...prev, mcpServers: servers } : prev));
+        const label =
+          snapshot?.mcpProfiles.find((p) => p.id === profileId)?.label ??
+          profileId;
+        pushToast('info', `Perfil MCP "${label}" aplicado.`);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo aplicar el perfil MCP.')
+        );
+      }
     },
     [adapter, snapshot?.mcpProfiles, pushToast]
   );
 
   const handleSafeRestartClient = useCallback(async () => {
-    const result = await adapter.safeRestartClient();
-    pushToast(result.ok ? 'success' : 'warn', result.message);
+    try {
+      const result = await adapter.safeRestartClient();
+      pushToast(result.ok ? 'success' : 'warn', result.message);
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo reiniciar el cliente MCP.')
+      );
+    }
   }, [adapter, pushToast]);
 
   const handleToggleSimulatedLock = useCallback(async () => {
-    const currentCount = snapshot?.agents.activeAgentsCount ?? 0;
-    const nextAgents = await adapter.setSimulatedActiveAgents(
-      currentCount > 0 ? 0 : 1
-    );
-    setSnapshot((prev) => (prev ? { ...prev, agents: nextAgents } : prev));
-    pushToast(
-      'info',
-      nextAgents.activeAgentsCount > 0
-        ? 'Agente simulado activo: reinicio MCP bloqueado.'
-        : 'Agentes simulados detenidos: reinicio MCP liberado.'
-    );
+    try {
+      const currentCount = snapshot?.agents.activeAgentsCount ?? 0;
+      const nextAgents = await adapter.setSimulatedActiveAgents(
+        currentCount > 0 ? 0 : 1
+      );
+      setSnapshot((prev) => (prev ? { ...prev, agents: nextAgents } : prev));
+      pushToast(
+        'info',
+        nextAgents.activeAgentsCount > 0
+          ? 'Agente simulado activo: reinicio MCP bloqueado.'
+          : 'Agentes simulados detenidos: reinicio MCP liberado.'
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo cambiar el estado simulado.')
+      );
+    }
   }, [adapter, snapshot?.agents.activeAgentsCount, pushToast]);
 
   const handleProjectAction = useCallback(
     async (projectId: string, action: ProjectActionType) => {
-      const result = await adapter.runProjectAction(projectId, action);
-      if (action === 'run-dev') {
-        const refreshed = await adapter.getInitialSnapshot();
-        setSnapshot((prev) =>
-          prev ? { ...prev, projects: refreshed.projects } : prev
+      try {
+        const result = await adapter.runProjectAction(projectId, action);
+        if (action === 'run-dev') {
+          const refreshed = await adapter.getInitialSnapshot();
+          setSnapshot((prev) =>
+            prev ? { ...prev, projects: refreshed.projects } : prev
+          );
+        }
+        pushToast(result.ok ? 'success' : 'error', result.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo ejecutar la acción del proyecto.')
         );
       }
-      pushToast(result.ok ? 'success' : 'error', result.message);
     },
     [adapter, pushToast]
   );
@@ -378,68 +593,126 @@ export default function App() {
 
   const handleAddIdea = useCallback(
     async (text: string, source: 'text' | 'voice'): Promise<IdeaNote> => {
-      const created = await adapter.addIdea(text, source);
-      setSnapshot((prev) =>
-        prev ? { ...prev, ideas: [created, ...prev.ideas] } : prev
-      );
-      pushToast('success', `Guardado en ideas/${created.targetFile}.`);
-      return created;
+      try {
+        const created = await adapter.addIdea(text, source);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                ideas: [
+                  created,
+                  ...prev.ideas.filter((n) => n.id !== created.id),
+                ],
+              }
+            : prev
+        );
+        const tagSummary = created.tags.map((t) => `#${t}`).join(' ');
+        pushToast('success', `Idea guardada (${tagSummary || 'inbox'}).`);
+        return created;
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo guardar la idea.')
+        );
+        throw err;
+      }
     },
     [adapter, pushToast]
   );
 
   const handleDeleteIdea = useCallback(
     async (ideaId: string) => {
-      const remaining = await adapter.deleteIdea(ideaId);
-      setSnapshot((prev) => (prev ? { ...prev, ideas: remaining } : prev));
-      pushToast('info', 'Idea eliminada.');
+      try {
+        const remaining = await adapter.deleteIdea(ideaId);
+        setSnapshot((prev) => (prev ? { ...prev, ideas: remaining } : prev));
+        pushToast('info', 'Idea eliminada.');
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo eliminar la idea.')
+        );
+      }
     },
     [adapter, pushToast]
   );
 
   const handleBatchTriage = useCallback(async () => {
-    const result = await adapter.batchTriageInbox();
-    setSnapshot((prev) =>
-      prev ? { ...prev, ideas: result.updatedIdeas } : prev
-    );
-    pushToast(
-      'success',
-      `${result.movedCount} notas clasificadas desde inbox.md.`
-    );
+    try {
+      const result = await adapter.batchTriageInbox();
+      setSnapshot((prev) =>
+        prev ? { ...prev, ideas: result.updatedIdeas } : prev
+      );
+      pushToast(
+        'success',
+        `${result.movedCount} notas clasificadas desde inbox.`
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo clasificar el inbox.')
+      );
+    }
   }, [adapter, pushToast]);
 
   const handleSelectCareerTrack = useCallback(
     async (trackId: string) => {
-      const activeId = await adapter.selectCareerTrack(trackId);
-      setSnapshot((prev) =>
-        prev ? { ...prev, activeCareerTrackId: activeId } : prev
-      );
+      try {
+        const activeId = await adapter.selectCareerTrack(trackId);
+        setSnapshot((prev) =>
+          prev ? { ...prev, activeCareerTrackId: activeId } : prev
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo seleccionar la ruta.')
+        );
+      }
     },
-    [adapter]
+    [adapter, pushToast]
   );
 
   const handleAdvanceCareerStep = useCallback(
     async (trackId: string) => {
-      const tracks = await adapter.advanceCareerStep(trackId);
-      setSnapshot((prev) => (prev ? { ...prev, careerTracks: tracks } : prev));
-      pushToast('success', 'Avance registrado en la ruta activa.');
+      try {
+        const tracks = await adapter.advanceCareerStep(trackId);
+        setSnapshot((prev) =>
+          prev ? { ...prev, careerTracks: tracks } : prev
+        );
+        pushToast('success', 'Avance registrado en la ruta activa.');
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo registrar el avance.')
+        );
+      }
     },
     [adapter, pushToast]
   );
 
   const handleAddCareerTrack = useCallback(
     async (name: string, firstMilestone: string, totalSteps: number) => {
-      const res = await adapter.addCareerTrack(name, firstMilestone, totalSteps);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              careerTracks: res.tracks,
-              activeCareerTrackId: res.activeId,
-            }
-          : prev
-      );
-      pushToast('success', `Ruta "${name}" creada.`);
+      try {
+        const res = await adapter.addCareerTrack(
+          name,
+          firstMilestone,
+          totalSteps
+        );
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                careerTracks: res.tracks,
+                activeCareerTrackId: res.activeId,
+              }
+            : prev
+        );
+        pushToast('success', `Ruta "${name}" creada.`);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo crear la ruta.')
+        );
+      }
     },
     [adapter, pushToast]
   );
@@ -450,7 +723,7 @@ export default function App() {
   );
 
   const inboxIdeasCount = useMemo(
-    () => snapshot?.ideas.filter((n) => n.targetFile === 'inbox.md').length ?? 0,
+    () => snapshot?.ideas.filter(isInboxIdea).length ?? 0,
     [snapshot?.ideas]
   );
 
@@ -469,8 +742,8 @@ export default function App() {
         onWindowAction={handleWindowAction}
       />
 
-      {/* Pinned Career & Tech Radar Strip */}
-      {snapshot && (
+      {/* Pinned Career & Tech Radar Strip (fixed height skeleton prevents vertical shift) */}
+      {snapshot ? (
         <CareerRadarStrip
           tracks={snapshot.careerTracks}
           activeTrackId={snapshot.activeCareerTrackId}
@@ -478,6 +751,20 @@ export default function App() {
           onAdvanceStep={handleAdvanceCareerStep}
           onAddTrack={handleAddCareerTrack}
         />
+      ) : (
+        <div
+          aria-hidden="true"
+          className="h-11 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-[var(--nd-border)] bg-[var(--nd-bg)]"
+        >
+          <div className="flex items-center gap-3 animate-pulse">
+            <div className="h-7 w-40 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
+            <div className="h-3 w-28 rounded bg-[var(--nd-surface-muted)]" />
+          </div>
+          <div className="flex items-center gap-2 animate-pulse">
+            <div className="h-7 w-20 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
+            <div className="h-7 w-16 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
+          </div>
+        </div>
       )}
 
       {/* Pinned Segmented Navigation Bar */}
@@ -489,22 +776,22 @@ export default function App() {
         inboxIdeasCount={inboxIdeasCount}
       />
 
-      {/* Level 2 Pending Approval Banner (visible only when an agent awaits confirmation) */}
-      <ApprovalBanner
-        approvals={pendingApprovals}
-        onResolve={handleResolveApproval}
-      />
-
       {/* Scrollable Main Content Pane */}
       <main className="flex-1 overflow-y-auto overflow-x-hidden nd-scroll px-4 sm:px-5 py-4">
         {!snapshot ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 animate-pulse">
-            {[0, 1, 2].map((idx) => (
-              <div
-                key={idx}
-                className="h-36 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]"
-              />
-            ))}
+          <div className="space-y-4 animate-pulse" aria-label="Cargando panel">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-40 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]"
+                />
+              ))}
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 h-72 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
+              <div className="lg:col-span-5 h-72 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
+            </div>
           </div>
         ) : (
           <motion.div
@@ -514,52 +801,74 @@ export default function App() {
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
           >
             {activeTab === 'control' && (
-              <ControlTab
-                telemetry={snapshot.telemetry}
-                services={snapshot.services}
-                mcpServers={snapshot.mcpServers}
-                mcpProfiles={snapshot.mcpProfiles}
-                activeAgentsCount={snapshot.agents.activeAgentsCount}
-                connectionMode={connection.mode}
-                onControlService={handleControlService}
-                onRegisterScript={handleRegisterScript}
-                onToggleMcpServer={handleToggleMcpServer}
-                onApplyMcpProfile={handleApplyMcpProfile}
-                onSafeRestartClient={handleSafeRestartClient}
-                onToggleSimulatedLock={handleToggleSimulatedLock}
-              />
+              <TabErrorBoundary moduleName="Control">
+                <ControlTab
+                  telemetry={snapshot.telemetry}
+                  services={snapshot.services}
+                  mcpServers={snapshot.mcpServers}
+                  mcpProfiles={snapshot.mcpProfiles}
+                  activeAgentsCount={snapshot.agents.activeAgentsCount}
+                  connectionMode={connection.mode}
+                  onControlService={handleControlService}
+                  onFetchServiceLogs={handleFetchServiceLogs}
+                  onRegisterScript={handleRegisterScript}
+                  onToggleMcpServer={handleToggleMcpServer}
+                  onApplyMcpProfile={handleApplyMcpProfile}
+                  onSafeRestartClient={handleSafeRestartClient}
+                  onToggleSimulatedLock={handleToggleSimulatedLock}
+                />
+              </TabErrorBoundary>
             )}
 
             {activeTab === 'projects' && (
-              <ProjectsTab
-                projects={snapshot.projects}
-                onProjectAction={handleProjectAction}
-              />
+              <TabErrorBoundary moduleName="Proyectos">
+                <ProjectsTab
+                  projects={snapshot.projects}
+                  onProjectAction={handleProjectAction}
+                />
+              </TabErrorBoundary>
             )}
 
             {activeTab === 'agents' && (
-              <AgentsTab
-                agents={snapshot.agents}
-                connectionMode={connection.mode}
-                isSimulating={isSimulatingAgents}
-                onSimulateRun={handleSimulateAgents}
-              />
+              <TabErrorBoundary moduleName="Agentes">
+                <AgentsTab
+                  agents={snapshot.agents}
+                  connectionMode={connection.mode}
+                  isSimulating={isSimulatingAgents}
+                  onSimulateRun={handleSimulateAgents}
+                />
+              </TabErrorBoundary>
             )}
 
             {activeTab === 'ideas' && (
-              <IdeasTab
-                ideas={snapshot.ideas}
-                onAddIdea={handleAddIdea}
-                onDeleteIdea={handleDeleteIdea}
-                onBatchTriage={handleBatchTriage}
-                onNotify={pushToast}
-              />
+              <TabErrorBoundary moduleName="Ideas">
+                <IdeasTab
+                  ideas={snapshot.ideas}
+                  projects={snapshot.projects}
+                  focusRequestId={ideaFocusSignal}
+                  onAddIdea={handleAddIdea}
+                  onDeleteIdea={handleDeleteIdea}
+                  onBatchTriage={handleBatchTriage}
+                  onNotify={pushToast}
+                />
+              </TabErrorBoundary>
             )}
           </motion.div>
         )}
       </main>
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      {/* Compact Floating Level 2 Approval Overlay (zero layout shift) */}
+      <ApprovalBanner
+        approvals={pendingApprovals}
+        onResolve={handleResolveApproval}
+        onExpire={handleExpireApproval}
+      />
+
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onUndo={handleUndoToast}
+      />
     </div>
   );
 }

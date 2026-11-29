@@ -177,11 +177,28 @@ class ServiceManager:
         self._observer = observer
 
     async def shutdown(self) -> None:
+        # 1. Cleanly terminate running child process trees (ephemeral services first)
+        # so zero orphan background processes remain on exit.
+        running_items = [
+            (svc_id, rec)
+            for svc_id, rec in self._services.items()
+            if rec.process is not None and rec.process.returncode is None
+        ]
+        running_items.sort(key=lambda item: 0 if item[1].policy == "ephemeral" else 1)
+        for svc_id, _ in running_items:
+            try:
+                await asyncio.wait_for(self.stop_service(svc_id), timeout=6.0)
+            except asyncio.TimeoutError:
+                rec = self._services.get(svc_id)
+                if rec is not None and rec.pid is not None:
+                    self._kill_process_tree(rec.pid)
+
+        # 2. Cancel TTL monitor loop and stop watchdog manifest observers cleanly.
         if self._ttl_task is not None:
             self._ttl_task.cancel()
             try:
-                await self._ttl_task
-            except asyncio.CancelledError:
+                await asyncio.wait_for(self._ttl_task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
             self._ttl_task = None
 
@@ -189,15 +206,6 @@ class ServiceManager:
             self._observer.stop()
             self._observer.join(timeout=2.0)
             self._observer = None
-
-        # Cleanly terminate every running child process so zero orphans remain.
-        running_ids = [
-            svc_id
-            for svc_id, rec in self._services.items()
-            if rec.process is not None and rec.process.returncode is None
-        ]
-        for svc_id in running_ids:
-            await self.stop_service(svc_id)
 
     async def _ephemeral_ttl_loop(self) -> None:
         while True:

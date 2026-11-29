@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+import logging
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import build_api_router
 from app.api.ws import build_ws_router
@@ -13,6 +18,8 @@ from app.config import Settings
 from app.core.command_bus import CommandBus
 from app.core.database import Database
 from app.core.event_bus import EventBus
+from app.core.logging_config import configure_logging
+from app.core.module_registry import FunctionModuleAdapter, ModuleRegistry
 from app.core.permissions import PermissionGuard
 from app.mcp_server.server import NodeDeckMcpToolkit, build_fastmcp_server
 from app.modules.agents_watcher import AgentsWatcher
@@ -23,6 +30,8 @@ from app.modules.scanner import ProjectScanner
 from app.modules.services import ServiceManager
 from app.modules.shutdown_guard import ShutdownGuard
 from app.modules.telemetry import TelemetryTracker
+
+logger = logging.getLogger("nodedeck.main")
 
 
 class NodeDeckRuntime:
@@ -68,8 +77,102 @@ class NodeDeckRuntime:
             event_bus=self.event_bus,
         )
 
+        self._poll_task: Optional[asyncio.Task[None]] = None
+        self._window_focus_callback: Optional[Callable[[], bool]] = None
+        self.registry = ModuleRegistry()
+        self._register_modules()
         self._register_commands()
         self.mcp_server, self.mcp_toolkit = build_fastmcp_server(self.command_bus)
+
+    def _register_modules(self) -> None:
+        """Registers domain modules so future extensions plug cleanly into startup/shutdown/snapshot."""
+
+        async def _career_snapshot() -> dict[str, Any]:
+            tracks, active_track_id = await self.career.list_tracks()
+            return {
+                "careerTracks": tracks,
+                "activeCareerTrackId": active_track_id,
+            }
+
+        async def _ideas_snapshot() -> dict[str, Any]:
+            return {"ideas": await self.ideas.get_ideas(limit=100)}
+
+        async def _mcp_startup() -> None:
+            self.mcp_manager.initialize()
+
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="career",
+                on_startup=self.career.initialize,
+                snapshot_fn=_career_snapshot,
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="shutdown_guard",
+                on_startup=self.shutdown_guard.initialize,
+                snapshot_fn=lambda: {"idleGuard": self.shutdown_guard.get_state()},
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="mcp_manager",
+                on_startup=_mcp_startup,
+                snapshot_fn=lambda: {
+                    "mcpServers": self.mcp_manager.list_servers(),
+                    "mcpProfiles": self.mcp_manager.list_profiles(),
+                },
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="ideas",
+                snapshot_fn=_ideas_snapshot,
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="telemetry",
+                snapshot_fn=lambda: {"telemetry": self.telemetry.poll()},
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="agents_watcher",
+                snapshot_fn=lambda: {"agents": self.agents_watcher.get_state()},
+            )
+        )
+        # Services & scanner registered last so reverse shutdown stops child processes
+        # and manifest watchers first.
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="services",
+                on_startup=self.services.initialize,
+                on_shutdown=self.services.shutdown,
+                snapshot_fn=lambda: {"services": self.services.list_services()},
+            )
+        )
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="scanner",
+                on_startup=self.scanner.scan,
+                snapshot_fn=lambda: {"projects": self.scanner.list_projects()},
+            )
+        )
+
+    def set_window_focus_callback(
+        self, callback: Optional[Callable[[], bool]]
+    ) -> None:
+        self._window_focus_callback = callback
+
+    def focus_window(self) -> bool:
+        if self._window_focus_callback is None:
+            return False
+        try:
+            return bool(self._window_focus_callback())
+        except Exception:
+            logger.exception("Error al invocar focus_window en escritorio.")
+            return False
 
     def _register_commands(self) -> None:
         # ---- Level 0: Read-Only ----
@@ -240,42 +343,125 @@ class NodeDeckRuntime:
         return await self.shutdown_guard.set_armed(bool(params.get("armed", True)))
 
     async def build_snapshot(self) -> dict[str, Any]:
-        tracks, active_track_id = await self.career.list_tracks()
-        ideas = await self.ideas.get_ideas(limit=100)
-        return {
-            "telemetry": self.telemetry.poll(),
-            "services": self.services.list_services(),
-            "mcpServers": self.mcp_manager.list_servers(),
-            "mcpProfiles": self.mcp_manager.list_profiles(),
-            "projects": self.scanner.list_projects(),
-            "agents": self.agents_watcher.get_state(),
-            "ideas": ideas,
-            "careerTracks": tracks,
-            "activeCareerTrackId": active_track_id,
-            "idleGuard": self.shutdown_guard.get_state(),
-            "pendingApprovals": self.permissions.list_pending(),
-        }
+        snapshot = await self.registry.collect_snapshot()
+        snapshot["pendingApprovals"] = self.permissions.list_pending()
+        return snapshot
+
+    async def _background_poll_loop(self) -> None:
+        last_agents_count: Optional[int] = None
+        last_today_tokens: Optional[int] = None
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                agents_state = self.agents_watcher.get_state()
+                current_count = int(agents_state.get("activeAgentsCount", 0))
+                if last_agents_count is None or current_count != last_agents_count:
+                    last_agents_count = current_count
+                    await self.event_bus.publish(
+                        "agent_tick", {"agents": agents_state}
+                    )
+
+                telemetry_state = self.telemetry.poll()
+                current_tokens = int(telemetry_state.get("todayTokens", 0))
+                if last_today_tokens is None or current_tokens != last_today_tokens:
+                    last_today_tokens = current_tokens
+                    await self.event_bus.publish(
+                        "telemetry_updated", {"telemetry": telemetry_state}
+                    )
+        except asyncio.CancelledError:
+            return
 
     async def startup(self, *, start_watchers: bool = True) -> None:
+        logger.info("Iniciando NodeDeckRuntime v%s", self.settings.version)
         await self.db.connect()
-        await self.career.initialize()
-        await self.shutdown_guard.initialize()
-        await self.services.initialize()
-        self.mcp_manager.initialize()
-        await self.scanner.scan()
+        await self.registry.startup_all()
         if start_watchers:
             self.services.start_manifest_watcher()
+            self._poll_task = asyncio.create_task(self._background_poll_loop())
 
     async def shutdown(self) -> None:
-        await self.services.shutdown()
+        logger.info("Ejecutando cierre ordenado de NodeDeckRuntime...")
+        # 1 & 2. Shutdown registered modules (services terminates ephemeral processes
+        # and stops watchdog observers cleanly).
+        await self.registry.shutdown_all(timeout_per_module=8.0)
+
+        # 2b. Stop background polling task.
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await asyncio.wait_for(self._poll_task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            self._poll_task = None
+
+        # 3. Close SQLite database cleanly.
         await self.db.close()
+        logger.info("NodeDeckRuntime detenido correctamente.")
+
+
+def _mount_static_frontend(app: FastAPI, dist_dir: Path) -> bool:
+    """Mounts compiled Vite dist/ assets and safe SPA fallback on same origin."""
+    resolved_dist = dist_dir.resolve()
+    index_file = resolved_dist / "index.html"
+    if not resolved_dist.is_dir() or not index_file.is_file():
+        return False
+
+    assets_dir = resolved_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="nodedeck-assets",
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def serve_spa_root() -> FileResponse:
+        return FileResponse(index_file)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa_fallback(full_path: str) -> FileResponse:
+        normalized = full_path.lstrip("/")
+        if (
+            normalized == "api"
+            or normalized.startswith("api/")
+            or normalized == "ws"
+            or normalized.startswith("ws/")
+            or normalized == "mcp"
+            or normalized.startswith("mcp/")
+        ):
+            raise HTTPException(status_code=404, detail="Not found")
+
+        if ".." in Path(normalized).parts:
+            raise HTTPException(status_code=404, detail="Invalid path")
+
+        candidate = (resolved_dist / normalized).resolve()
+        try:
+            is_inside = candidate.is_relative_to(resolved_dist)
+        except ValueError:
+            is_inside = False
+
+        if not is_inside:
+            raise HTTPException(status_code=404, detail="Invalid path")
+
+        if candidate.is_file():
+            return FileResponse(candidate)
+
+        return FileResponse(index_file)
+
+    logger.info("Sirviendo frontend compilado desde %s", resolved_dist)
+    return True
 
 
 def create_app(
     settings: Optional[Settings] = None,
     *,
     start_watchers: bool = True,
+    dist_dir: Optional[Path] = None,
+    enable_logging: bool = False,
 ) -> FastAPI:
+    if enable_logging:
+        configure_logging(console=True)
+
     cfg = settings or Settings()
     runtime = NodeDeckRuntime(cfg)
 
@@ -310,6 +496,9 @@ def create_app(
     if callable(sse_factory):
         app.mount("/mcp", sse_factory())
 
+    target_dist = dist_dir if dist_dir is not None else cfg.resolve_dist_dir()
+    app.state.serving_static_dist = _mount_static_frontend(app, target_dist)
+
     return app
 
 
@@ -317,6 +506,7 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    configure_logging(console=True)
     cfg = Settings()
     # Strictly bind to loopback 127.0.0.1 (never 0.0.0.0).
     uvicorn.run(

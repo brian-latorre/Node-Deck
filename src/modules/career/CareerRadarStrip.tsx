@@ -1,8 +1,11 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, Flame, Plus, Settings2, X } from 'lucide-react';
+import { Flame, Plus, Settings2, X } from 'lucide-react';
 import type { CareerTrack } from '../../types/nodedeck';
 import { DotProgressBar } from '../../components/charts/DotProgressBar';
+import { CustomSelect } from '../../components/ui/CustomSelect';
+import { NumberStepper } from '../../components/ui/NumberStepper';
+import { TextInput } from '../../components/ui/TextInput';
 
 interface CareerRadarStripProps {
   tracks: CareerTrack[];
@@ -22,9 +25,19 @@ export function CareerRadarStrip({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newMilestone, setNewMilestone] = useState('');
-  const [newSteps, setNewSteps] = useState('8');
+  const [newSteps, setNewSteps] = useState<number>(8);
   const [formError, setFormError] = useState<string | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const trackOptions = useMemo(
+    () =>
+      tracks.map((track) => ({
+        value: track.id,
+        label: track.name,
+        meta: `${track.completedSteps}/${track.totalSteps}`,
+      })),
+    [tracks]
+  );
 
   const activeTrack =
     tracks.find((t) => t.id === activeTrackId) ?? tracks[0];
@@ -66,16 +79,15 @@ export function CareerRadarStrip({
       setFormError('Escribe el nombre de la ruta.');
       return;
     }
-    const parsedSteps = Number.parseInt(newSteps, 10);
-    if (Number.isNaN(parsedSteps) || parsedSteps < 3 || parsedSteps > 20) {
+    if (newSteps < 3 || newSteps > 20) {
       setFormError('Define entre 3 y 20 hitos.');
       return;
     }
     setFormError(null);
-    onAddTrack(newName.trim(), newMilestone.trim(), parsedSteps);
+    onAddTrack(newName.trim(), newMilestone.trim(), newSteps);
     setNewName('');
     setNewMilestone('');
-    setNewSteps('8');
+    setNewSteps(8);
     setPopoverOpen(false);
   };
 
@@ -86,23 +98,17 @@ export function CareerRadarStrip({
     >
       {/* Left: Track Selector + Dot Progress + Current Milestone */}
       <div className="flex items-center gap-3 min-w-0 flex-1">
-        <div className="relative shrink-0">
-          <label htmlFor="career-track-select" className="sr-only">
-            Ruta activa de estudio
-          </label>
-          <select
+        <div className="shrink-0">
+          <CustomSelect
             id="career-track-select"
             value={activeTrack.id}
-            onChange={(e) => onSelectTrack(e.target.value)}
-            className="appearance-none h-7 pl-2.5 pr-7 rounded-md border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] text-xs font-semibold text-[var(--nd-fg)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
-          >
-            {tracks.map((track) => (
-              <option key={track.id} value={track.id}>
-                {track.name}
-              </option>
-            ))}
-          </select>
-          <ChevronDown className="w-3.5 h-3.5 text-[var(--nd-fg-muted)] pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
+            options={trackOptions}
+            onChange={onSelectTrack}
+            ariaLabel="Ruta activa de estudio"
+            className="min-w-[168px]"
+            menuWidthClass="min-w-[232px]"
+            size="sm"
+          />
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -227,29 +233,28 @@ export function CareerRadarStrip({
                 <div className="text-[11px] font-semibold text-[var(--nd-fg)]">
                   Nueva ruta
                 </div>
-                <input
-                  type="text"
+                <TextInput
+                  size="sm"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="Nombre (ej. Docker & CI)"
-                  className="w-full h-8 px-2.5 rounded-md border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+                  aria-label="Nombre de la nueva ruta"
                 />
-                <div className="flex gap-2">
-                  <input
-                    type="text"
+                <div className="flex items-center gap-2">
+                  <TextInput
+                    size="sm"
+                    containerClassName="flex-1"
                     value={newMilestone}
                     onChange={(e) => setNewMilestone(e.target.value)}
                     placeholder="Primer hito"
-                    className="flex-1 h-8 px-2.5 rounded-md border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs text-[var(--nd-fg)] placeholder:text-[var(--nd-fg-subtle)] focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+                    aria-label="Primer hito"
                   />
-                  <input
-                    type="number"
+                  <NumberStepper
+                    value={newSteps}
                     min={3}
                     max={20}
-                    value={newSteps}
-                    onChange={(e) => setNewSteps(e.target.value)}
-                    aria-label="Total de hitos"
-                    className="w-16 h-8 px-2 rounded-md border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] font-mono text-xs text-[var(--nd-fg)] tabular-nums focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+                    onChange={setNewSteps}
+                    ariaLabel="Total de hitos"
                   />
                 </div>
                 {formError && (

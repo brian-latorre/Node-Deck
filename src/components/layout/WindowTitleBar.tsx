@@ -1,5 +1,6 @@
 import {
   ArrowDownToLine,
+  LayoutPanelTop,
   Maximize2,
   Minus,
   Moon,
@@ -13,7 +14,10 @@ import type {
   IdleGuardState,
   ThemeMode,
 } from '../../types/nodedeck';
-import type { WindowAction } from '../../services/windowBridge';
+import {
+  isPyWebViewAvailable,
+  type WindowAction,
+} from '../../services/windowBridge';
 
 interface WindowTitleBarProps {
   connection: ConnectionState;
@@ -166,6 +170,18 @@ export function WindowTitleBar({
           className="h-4 w-px bg-[var(--nd-border)] mx-1 shrink-0"
           aria-hidden="true"
         />
+
+        {isPyWebViewAvailable() && (
+          <button
+            type="button"
+            onClick={() => onWindowAction('redockTopVertical')}
+            aria-label="Reanclar en monitor vertical"
+            title="Reanclar en monitor vertical"
+            className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+          >
+            <LayoutPanelTop className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         <button
           type="button"

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from datetime import datetime
@@ -291,15 +292,28 @@ class ProjectScanner:
         creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
         if action == "open-folder":
             if os.name == "nt":
-                subprocess.Popen(["explorer", str(target_path)], creationflags=creationflags)
+                explorer_bin = shutil.which("explorer") or "explorer.exe"
+                subprocess.Popen(
+                    [explorer_bin, str(target_path)],
+                    creationflags=creationflags,
+                )
             return {"ok": True, "message": f"Explorador abierto en {target_path}"}
 
         if action == "terminal":
             if os.name == "nt":
-                try:
-                    subprocess.Popen(["wt", "-d", str(target_path)], creationflags=creationflags)
-                except FileNotFoundError:
-                    subprocess.Popen(["cmd", "/k", "cd", "/d", str(target_path)])
+                wt_bin = shutil.which("wt")
+                if wt_bin:
+                    subprocess.Popen(
+                        [wt_bin, "-d", str(target_path)],
+                        cwd=str(target_path),
+                        creationflags=creationflags,
+                    )
+                else:
+                    pwsh_bin = shutil.which("powershell") or "powershell.exe"
+                    subprocess.Popen(
+                        [pwsh_bin, "-NoExit"],
+                        cwd=str(target_path),
+                    )
             return {
                 "ok": True,
                 "message": f"Terminal iniciada en {project['name']} ({project['gitBranch']})",
@@ -307,7 +321,12 @@ class ProjectScanner:
 
         if action == "ide":
             if os.name == "nt":
-                subprocess.Popen(["code", str(target_path)], creationflags=creationflags)
+                code_bin = shutil.which("code") or "code.cmd"
+                subprocess.Popen(
+                    [code_bin, str(target_path)],
+                    cwd=str(target_path),
+                    creationflags=creationflags,
+                )
             return {"ok": True, "message": f"IDE abierto para {project['name']}"}
 
         if action == "run-dev":

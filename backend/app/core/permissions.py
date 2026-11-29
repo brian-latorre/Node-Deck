@@ -160,7 +160,11 @@ class PermissionGuard:
             self._pending.pop(approval_id, None)
             await self.event_bus.publish(
                 "approval_resolved",
-                {"id": approval_id, "status": "expired", "approved": False},
+                {
+                    "approvalId": approval_id,
+                    "approved": False,
+                    "status": "expired",
+                },
             )
             raise ApprovalDeniedError(
                 approval_id,
@@ -187,9 +191,9 @@ class PermissionGuard:
             record.future.set_result(approved)
 
         result = {
-            "id": approval_id,
-            "status": record.status,
+            "approvalId": approval_id,
             "approved": approved,
+            "status": record.status,
         }
         await self.event_bus.publish("approval_resolved", result)
         return result

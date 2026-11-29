@@ -334,7 +334,7 @@ export function AgentsTab({
                 transition={{ type: 'spring', stiffness: 380, damping: 32 }}
                 className="overflow-hidden border-t border-[var(--nd-border)] divide-y divide-[var(--nd-border)]"
               >
-                {agents.advisorFeed.map((note) => (
+                {agents.advisorFeed.slice(0, 10).map((note) => (
                   <div key={note.id} className="px-4 py-2.5 flex gap-2.5">
                     {note.severity === 'ok' ? (
                       <CheckCircle2 className="w-3.5 h-3.5 text-[var(--nd-ok)] shrink-0 mt-0.5" />
@@ -378,7 +378,7 @@ export function AgentsTab({
           </div>
 
           <ol className="divide-y divide-[var(--nd-border)]">
-            {agents.timeline.map((event) => (
+            {agents.timeline.slice(0, 25).map((event) => (
               <li
                 key={event.id}
                 className="px-4 py-2.5 flex items-baseline justify-between gap-3 text-xs"

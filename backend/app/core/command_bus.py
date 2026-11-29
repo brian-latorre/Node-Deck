@@ -100,23 +100,46 @@ class CommandBus:
             summary=summary,
         )
 
-        # Level 1 emits a WebSocket action notice with undo metadata.
+        # Level 1 emits agent_action_toast with undo metadata for UI feedback.
         if level == PermissionLevel.AUTONOMOUS_REVERSIBLE:
             undo_meta: Optional[dict[str, Any]] = None
             builder = self._undo_builders.get(action)
             if builder is not None:
                 undo_meta = builder(payload, result)
-            await self.event_bus.publish(
-                "action_notice",
-                {
-                    "action": action,
-                    "actor": actor,
-                    "summary": summary,
-                    "undo": undo_meta,
-                },
-            )
+            normalized_actor = "agent" if actor == "agent" else "user"
+            toast_payload: dict[str, Any] = {
+                "action": action,
+                "summary": self._build_human_summary(action, payload, result),
+                "actor": normalized_actor,
+                "undoable": undo_meta is not None,
+            }
+            if undo_meta is not None:
+                toast_payload["undoPayload"] = undo_meta
+            await self.event_bus.publish("agent_action_toast", toast_payload)
 
         return result
+
+    @staticmethod
+    def _build_human_summary(
+        action: str,
+        params: dict[str, Any],
+        result: Any,
+    ) -> str:
+        if action == "capture_idea" and isinstance(result, dict):
+            return f"Idea guardada en ideas/{result.get('targetFile', 'inbox.md')}."
+        if action == "start_service" and isinstance(result, dict):
+            return f"Servicio iniciado: {result.get('name', params.get('service_id', ''))}."
+        if action == "stop_service" and isinstance(result, dict):
+            return f"Servicio detenido: {result.get('name', params.get('service_id', ''))}."
+        if action == "restart_service" and isinstance(result, dict):
+            return f"Servicio reiniciado: {result.get('name', params.get('service_id', ''))}."
+        if action == "register_script" and isinstance(result, dict):
+            return f"Script registrado: {result.get('name', params.get('name', ''))}."
+        if action == "complete_career_step":
+            return "Hito de estudio avanzado en la ruta activa."
+        if action == "batch_triage_inbox" and isinstance(result, dict):
+            return f"{result.get('movedCount', 0)} notas clasificadas desde inbox."
+        return f"Acción completada: {action}."
 
     @staticmethod
     def _build_summary(

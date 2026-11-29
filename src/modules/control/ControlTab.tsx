@@ -7,6 +7,7 @@ import type {
   McpServer,
   RegisterScriptPayload,
   ServiceItem,
+  ServiceLogsResponse,
 } from '../../types/nodedeck';
 import { TelemetryRow } from './TelemetryRow';
 import { ServiceDeckSection } from './ServiceDeckSection';
@@ -24,6 +25,10 @@ interface ControlTabProps {
     serviceId: string,
     action: 'start' | 'stop' | 'restart'
   ) => void;
+  onFetchServiceLogs: (
+    serviceId: string,
+    lines?: number
+  ) => Promise<ServiceLogsResponse>;
   onRegisterScript: (payload: RegisterScriptPayload) => Promise<void>;
   onToggleMcpServer: (serverId: string) => void;
   onApplyMcpProfile: (profileId: McpProfileId) => void;
@@ -39,6 +44,7 @@ export function ControlTab({
   activeAgentsCount,
   connectionMode,
   onControlService,
+  onFetchServiceLogs,
   onRegisterScript,
   onToggleMcpServer,
   onApplyMcpProfile,
@@ -56,6 +62,7 @@ export function ControlTab({
           <ServiceDeckSection
             services={services}
             onControlService={onControlService}
+            onFetchServiceLogs={onFetchServiceLogs}
             onOpenRegisterModal={() => setModalOpen(true)}
           />
         </div>
