@@ -1,0 +1,259 @@
+export type ThemeMode = 'dark' | 'light';
+
+export type NavTabId = 'control' | 'projects' | 'agents' | 'ideas';
+
+export type ConnectionMode = 'mock' | 'local';
+
+export interface ConnectionState {
+  mode: ConnectionMode;
+  endpoint: string;
+  wsEndpoint: string;
+  connected: boolean;
+  checking: boolean;
+  lastCheckedAt: string | null;
+}
+
+export interface IdleGuardState {
+  armed: boolean;
+  timeoutSeconds: number;
+}
+
+export interface DailyTokenPoint {
+  dayLabel: string;
+  dateIso: string;
+  tokens: number;
+  sessions: number;
+}
+
+export interface HourlyVelocityPoint {
+  hour: number;
+  label: string;
+  tokens: number;
+  activeTools: number;
+}
+
+export interface LocalTelemetry {
+  sourceFile: string;
+  todayTokens: number;
+  dailySoftTarget: number;
+  activeSessionsToday: number;
+  topModel: string;
+  activeToolsCount: number;
+  weeklyTrend: DailyTokenPoint[];
+  intradayVelocity: HourlyVelocityPoint[];
+}
+
+export type ServiceStatus = 'RUNNING' | 'STOPPED' | 'ERROR';
+
+export interface ServiceItem {
+  id: string;
+  name: string;
+  command: string;
+  cwd: string;
+  autoStart: boolean;
+  status: ServiceStatus;
+  cpuPercent: number;
+  ramMb: number;
+  pid: number | null;
+  uptimeSeconds: number;
+  logs: string[];
+}
+
+export interface RegisterScriptPayload {
+  name: string;
+  command: string;
+  cwd: string;
+  autoStart: boolean;
+}
+
+export type McpProfileId = 'web-dev' | 'minecraft' | 'study-research';
+
+export interface McpServer {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'sse';
+  enabled: boolean;
+  estimatedContextTokens: number;
+  toolsCount: number;
+  profiles: McpProfileId[];
+}
+
+export interface McpProfile {
+  id: McpProfileId;
+  label: string;
+  serverIds: string[];
+}
+
+export type ProjectEnvironment = 'development' | 'ai-dev';
+
+export type TechStackTag =
+  | 'Python'
+  | 'React'
+  | 'Minecraft/Packwiz'
+  | 'Docker'
+  | 'FastAPI';
+
+export type ProjectActionType = 'open-folder' | 'terminal' | 'ide' | 'run-dev';
+
+export interface ProjectEntry {
+  id: string;
+  name: string;
+  environment: ProjectEnvironment;
+  rootPath: string;
+  fullPath: string;
+  stack: TechStackTag[];
+  gitBranch: string;
+  dirtyFiles: number;
+  activePort: number | null;
+  lastModifiedLabel: string;
+  lastModifiedMinutesAgo: number;
+}
+
+export type SubagentStatus = 'idle' | 'running' | 'verifying' | 'completed';
+
+export interface SubagentNode {
+  id: string;
+  name: string;
+  role: string;
+  model: string;
+  status: SubagentStatus;
+  progress: number;
+  tokens: number;
+  currentTarget: string;
+}
+
+export interface RoutingDecision {
+  id: string;
+  summary: string;
+  strategy: string;
+  activeForks: number;
+  updatedAt: string;
+}
+
+export interface AdvisorNote {
+  id: string;
+  severity: 'ok' | 'warn' | 'info';
+  title: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface AgentTimelineEvent {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  filePath?: string;
+}
+
+export interface AgentOrchestrationState {
+  sessionId: string;
+  status: 'idle' | 'running' | 'completed';
+  model: string;
+  effortLevel: 'Bajo' | 'Medio' | 'Alto';
+  elapsedSeconds: number;
+  filesTouched: number;
+  activeAgentsCount: number;
+  routing: RoutingDecision;
+  subagents: SubagentNode[];
+  advisorFeed: AdvisorNote[];
+  timeline: AgentTimelineEvent[];
+}
+
+export type IdeaTargetFile =
+  | 'minecraft.md'
+  | 'web.md'
+  | 'nodedeck.md'
+  | 'career.md'
+  | 'inbox.md';
+
+export interface IdeaNote {
+  id: string;
+  rawText: string;
+  cleanText: string;
+  targetFile: IdeaTargetFile;
+  matchedRule: string;
+  tags: string[];
+  createdAt: string;
+  source: 'text' | 'voice';
+  triagedByBatch?: boolean;
+}
+
+export interface CareerTrack {
+  id: string;
+  name: string;
+  completedSteps: number;
+  totalSteps: number;
+  currentMilestone: string;
+  milestones: string[];
+  streakDays: number;
+}
+
+export interface ToastMessage {
+  id: string;
+  tone: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+}
+
+export interface ActionResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface NodeDeckSnapshot {
+  telemetry: LocalTelemetry;
+  services: ServiceItem[];
+  mcpServers: McpServer[];
+  mcpProfiles: McpProfile[];
+  projects: ProjectEntry[];
+  agents: AgentOrchestrationState;
+  ideas: IdeaNote[];
+  careerTracks: CareerTrack[];
+  activeCareerTrackId: string;
+  idleGuard: IdleGuardState;
+}
+
+export type WsEventType =
+  | 'snapshot'
+  | 'service_updated'
+  | 'agent_tick'
+  | 'telemetry_updated'
+  | 'idea_added';
+
+export interface WsEventEnvelope {
+  type: WsEventType;
+  timestamp: string;
+  payload: Partial<NodeDeckSnapshot>;
+}
+
+export interface INodeDeckAdapter {
+  readonly mode: ConnectionMode;
+  getInitialSnapshot(): Promise<NodeDeckSnapshot>;
+  toggleIdleGuard(): Promise<IdleGuardState>;
+  controlService(
+    serviceId: string,
+    action: 'start' | 'stop' | 'restart'
+  ): Promise<ServiceItem>;
+  registerScript(payload: RegisterScriptPayload): Promise<ServiceItem>;
+  toggleMcpServer(serverId: string): Promise<McpServer[]>;
+  applyMcpProfile(profileId: McpProfileId): Promise<McpServer[]>;
+  safeRestartClient(): Promise<ActionResult>;
+  setSimulatedActiveAgents(count: number): Promise<AgentOrchestrationState>;
+  runProjectAction(
+    projectId: string,
+    action: ProjectActionType
+  ): Promise<ActionResult>;
+  triggerAgentSimulation(
+    onTick: (state: AgentOrchestrationState) => void
+  ): () => void;
+  addIdea(text: string, source: 'text' | 'voice'): Promise<IdeaNote>;
+  deleteIdea(ideaId: string): Promise<IdeaNote[]>;
+  batchTriageInbox(): Promise<{ updatedIdeas: IdeaNote[]; movedCount: number }>;
+  selectCareerTrack(trackId: string): Promise<string>;
+  advanceCareerStep(trackId: string): Promise<CareerTrack[]>;
+  addCareerTrack(
+    name: string,
+    firstMilestone: string,
+    totalSteps: number
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }>;
+}
