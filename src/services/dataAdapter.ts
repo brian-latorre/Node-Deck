@@ -12,6 +12,7 @@ import type {
   ProjectActionType,
   RegisterScriptPayload,
   ServiceItem,
+  WsEventEnvelope,
 } from '../types/nodedeck';
 import {
   classifyInboxForBatchTriage,
@@ -55,6 +56,18 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
   async getInitialSnapshot(): Promise<NodeDeckSnapshot> {
     return deepClone(this.state);
+  }
+
+  async resolveApproval(
+    _approvalId: string,
+    approved: boolean
+  ): Promise<ActionResult> {
+    return {
+      ok: true,
+      message: approved
+        ? 'Aprobación simulada en Mock Mode.'
+        : 'Acción rechazada en Mock Mode.',
+    };
   }
 
   async toggleIdleGuard(): Promise<IdleGuardState> {
@@ -537,6 +550,55 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
 
   async getInitialSnapshot(): Promise<NodeDeckSnapshot> {
     return this.requestJson<NodeDeckSnapshot>('/api/snapshot');
+  }
+
+  subscribeEvents(onEvent: (envelope: WsEventEnvelope) => void): () => void {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(this.wsUrl);
+      ws.onmessage = (event: MessageEvent<string>) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse(event.data) as WsEventEnvelope;
+          if (parsed && typeof parsed.type === 'string') {
+            onEvent(parsed);
+          }
+        } catch {
+          // Ignore malformed WS frame
+        }
+      };
+    } catch {
+      return () => {};
+    }
+
+    return () => {
+      closed = true;
+      try {
+        ws?.close();
+      } catch {
+        // Ignore close errors
+      }
+    };
+  }
+
+  async resolveApproval(
+    approvalId: string,
+    approved: boolean
+  ): Promise<ActionResult> {
+    const res = await this.requestJson<{ status: string; approved: boolean }>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approved }),
+      }
+    );
+    return {
+      ok: true,
+      message: res.approved
+        ? 'Acción de agente aprobada.'
+        : 'Acción de agente rechazada.',
+    };
   }
 
   async toggleIdleGuard(): Promise<IdleGuardState> {

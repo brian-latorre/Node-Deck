@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from app.core.permissions import ApprovalDeniedError
+
+
+class RegisterScriptBody(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    command: str = Field(min_length=1, max_length=500)
+    cwd: str = Field(min_length=1, max_length=500)
+    autoStart: bool = False
+    policy: Literal["ephemeral", "on-demand", "persistent"] = "on-demand"
+    idleTtlSeconds: int = Field(default=300, ge=30, le=86400)
+
+
+class ProjectActionBody(BaseModel):
+    action: Literal["open-folder", "terminal", "ide", "run-dev"]
+
+
+class AddIdeaBody(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    source: Literal["text", "voice"] = "text"
+
+
+class SelectCareerBody(BaseModel):
+    trackId: str = Field(min_length=1, max_length=120)
+
+
+class AddCareerTrackBody(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    firstMilestone: str = Field(default="Primer hito definido", max_length=240)
+    totalSteps: int = Field(default=8, ge=3, le=20)
+
+
+class ResolveApprovalBody(BaseModel):
+    approved: bool
+
+
+def _runtime(request: Request) -> Any:
+    return request.app.state.runtime
+
+
+def build_api_router() -> APIRouter:
+    router = APIRouter(prefix="/api", tags=["nodedeck"])
+
+    @router.get("/health")
+    async def health(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return {
+            "status": "ok",
+            "version": rt.settings.version,
+            "mode": "local",
+        }
+
+    @router.get("/snapshot")
+    async def get_snapshot(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("get_snapshot", {}, actor="ui")
+
+    # ---- System / Shutdown Guard ----
+    @router.post("/system/idle-guard/toggle")
+    async def toggle_idle_guard(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("arm_shutdown_guard", {"toggle": True}, actor="ui")
+
+    # ---- Services ----
+    @router.get("/services")
+    async def list_services(request: Request) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("list_services", {}, actor="ui")
+
+    @router.get("/services/{service_id}/logs")
+    async def get_service_logs(
+        request: Request,
+        service_id: str,
+        lines: int = Query(default=30, ge=1, le=80),
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "get_service_logs",
+                {"service_id": service_id, "lines": lines},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/services")
+    async def register_script(
+        request: Request,
+        body: RegisterScriptBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "register_script",
+                {
+                    "name": body.name,
+                    "command": body.command,
+                    "cwd": body.cwd,
+                    "auto_start": body.autoStart,
+                    "policy": body.policy,
+                    "idle_ttl_seconds": body.idleTtlSeconds,
+                },
+                actor="ui",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/services/{service_id}/{action}")
+    async def control_service(
+        request: Request,
+        service_id: str,
+        action: Literal["start", "stop", "restart"],
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        cmd_action = f"{action}_service"
+        try:
+            return await rt.command_bus.execute(
+                cmd_action,
+                {"service_id": service_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/services/{service_id}")
+    async def delete_service(request: Request, service_id: str) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "delete_service",
+                {"service_id": service_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ApprovalDeniedError as exc:
+            raise HTTPException(status_code=403, detail=exc.reason) from exc
+
+    # ---- MCP Switcher ----
+    @router.get("/mcp")
+    async def get_mcp_status(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("get_mcp_status", {}, actor="ui")
+
+    @router.post("/mcp/servers/{server_id}/toggle")
+    async def toggle_mcp_server(
+        request: Request,
+        server_id: str,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "update_mcp_config",
+                {"mode": "toggle_server", "server_id": server_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/mcp/profiles/{profile_id}/apply")
+    async def apply_mcp_profile(
+        request: Request,
+        profile_id: str,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "update_mcp_config",
+                {"mode": "apply_profile", "profile_id": profile_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/mcp/client/safe-restart")
+    async def safe_restart_client(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("restart_ai_client", {}, actor="ui")
+
+    # ---- Projects Scanner ----
+    @router.get("/projects")
+    async def list_projects(
+        request: Request,
+        env: Optional[str] = None,
+        stack: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "list_projects",
+            {"env": env, "stack": stack},
+            actor="ui",
+        )
+
+    @router.post("/projects/rescan")
+    async def rescan_projects(request: Request) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("rescan_projects", {}, actor="ui")
+
+    @router.post("/projects/{project_id}/action")
+    async def run_project_action(
+        request: Request,
+        project_id: str,
+        body: ProjectActionBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "run_project_action",
+                {"project_id": project_id, "action": body.action},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---- Ideas Engine ----
+    @router.get("/ideas")
+    async def list_ideas(
+        request: Request,
+        tag: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "get_ideas",
+            {"tag": tag, "status": status, "limit": limit},
+            actor="ui",
+        )
+
+    @router.post("/ideas")
+    async def add_idea(request: Request, body: AddIdeaBody) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "capture_idea",
+                {"text": body.text, "source": body.source},
+                actor="ui",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/ideas/{idea_id}")
+    async def delete_idea(request: Request, idea_id: str) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "delete_idea",
+            {"idea_id": idea_id},
+            actor="ui",
+        )
+
+    @router.post("/ideas/batch-triage")
+    async def batch_triage_inbox(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("batch_triage_inbox", {}, actor="ui")
+
+    # ---- Career & Tech Radar ----
+    @router.post("/career/select")
+    async def select_career_track(
+        request: Request,
+        body: SelectCareerBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            active_id = await rt.command_bus.execute(
+                "select_career_track",
+                {"track_id": body.trackId},
+                actor="ui",
+            )
+            return {"activeTrackId": active_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/career/{track_id}/advance")
+    async def advance_career_step(
+        request: Request,
+        track_id: str,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "complete_career_step",
+                {"track_id": track_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/career/tracks")
+    async def add_career_track(
+        request: Request,
+        body: AddCareerTrackBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "add_career_track",
+                {
+                    "name": body.name,
+                    "first_milestone": body.firstMilestone,
+                    "total_steps": body.totalSteps,
+                },
+                actor="ui",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---- Level 2 Approval Queue ----
+    @router.get("/approvals")
+    async def list_pending_approvals(request: Request) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return rt.permissions.list_pending()
+
+    @router.post("/approvals/{approval_id}/resolve")
+    async def resolve_approval(
+        request: Request,
+        approval_id: str,
+        body: ResolveApprovalBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        resolved = await rt.permissions.resolve_approval(
+            approval_id, approved=body.approved
+        )
+        if resolved is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Aprobación pendiente no encontrada o expirada: {approval_id}",
+            )
+        return resolved
+
+    return router

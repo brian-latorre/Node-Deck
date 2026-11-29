@@ -45,12 +45,15 @@ export interface LocalTelemetry {
 
 export type ServiceStatus = 'RUNNING' | 'STOPPED' | 'ERROR';
 
+export type ServicePolicy = 'ephemeral' | 'on-demand' | 'persistent';
+
 export interface ServiceItem {
   id: string;
   name: string;
   command: string;
   cwd: string;
   autoStart: boolean;
+  policy?: ServicePolicy;
   status: ServiceStatus;
   cpuPercent: number;
   ramMb: number;
@@ -160,12 +163,14 @@ export interface AgentOrchestrationState {
   timeline: AgentTimelineEvent[];
 }
 
-export type IdeaTargetFile =
+export type StandardIdeaTargetFile =
   | 'minecraft.md'
   | 'web.md'
   | 'nodedeck.md'
   | 'career.md'
   | 'inbox.md';
+
+export type IdeaTargetFile = StandardIdeaTargetFile | (string & {});
 
 export interface IdeaNote {
   id: string;
@@ -174,9 +179,21 @@ export interface IdeaNote {
   targetFile: IdeaTargetFile;
   matchedRule: string;
   tags: string[];
+  status?: 'inbox' | 'categorized';
   createdAt: string;
   source: 'text' | 'voice';
   triagedByBatch?: boolean;
+}
+
+export interface PendingApproval {
+  id: string;
+  action: string;
+  actor: string;
+  summary: string;
+  paramsPreview: Record<string, string | number | boolean>;
+  createdAt: string;
+  expiresAt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
 }
 
 export interface CareerTrack {
@@ -211,24 +228,44 @@ export interface NodeDeckSnapshot {
   careerTracks: CareerTrack[];
   activeCareerTrackId: string;
   idleGuard: IdleGuardState;
+  pendingApprovals?: PendingApproval[];
 }
 
 export type WsEventType =
   | 'snapshot'
+  | 'pong'
   | 'service_updated'
+  | 'mcp_updated'
+  | 'career_updated'
+  | 'idle_guard_updated'
   | 'agent_tick'
   | 'telemetry_updated'
-  | 'idea_added';
+  | 'idea_added'
+  | 'approval_requested'
+  | 'approval_resolved'
+  | 'action_notice';
+
+export interface WsEventPayload extends Partial<NodeDeckSnapshot> {
+  approval?: PendingApproval;
+  id?: string;
+  status?: string;
+  approved?: boolean;
+  action?: string;
+  actor?: string;
+  summary?: string;
+}
 
 export interface WsEventEnvelope {
   type: WsEventType;
   timestamp: string;
-  payload: Partial<NodeDeckSnapshot>;
+  payload: WsEventPayload;
 }
 
 export interface INodeDeckAdapter {
   readonly mode: ConnectionMode;
   getInitialSnapshot(): Promise<NodeDeckSnapshot>;
+  subscribeEvents?(onEvent: (envelope: WsEventEnvelope) => void): () => void;
+  resolveApproval(approvalId: string, approved: boolean): Promise<ActionResult>;
   toggleIdleGuard(): Promise<IdleGuardState>;
   controlService(
     serviceId: string,

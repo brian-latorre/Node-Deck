@@ -423,6 +423,14 @@ export function IdeasTab({
                         <span className="text-[var(--nd-accent)]">
                           ideas/{note.targetFile}
                         </span>
+                        {note.tags.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {note.tags.map((t) => `#${t}`).join(' ')}
+                            </span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span>{note.matchedRule}</span>
                         <span aria-hidden="true">·</span>

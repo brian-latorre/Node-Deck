@@ -14,10 +14,13 @@ Used by `probeLocalBackendHealth()` to switch from `MockDataAdapter` to `LocalBa
 ```json
 {
   "status": "ok",
-  "version": "2.0.0",
-  "platform": "win32"
+  "version": "0.2.0",
+  "mode": "local"
 }
 ```
+
+### `GET /api/approvals` & `POST /api/approvals/{approval_id}/resolve`
+Lists or resolves Level 2 agent approval requests (`{ "approved": true | false }`).
 
 ### `GET /api/snapshot`
 Returns a full `NodeDeckSnapshot` object containing:
@@ -31,6 +34,7 @@ Returns a full `NodeDeckSnapshot` object containing:
 - `careerTracks: CareerTrack[]`
 - `activeCareerTrackId: string`
 - `idleGuard: IdleGuardState`
+- `pendingApprovals: PendingApproval[]`
 
 ---
 

@@ -7,10 +7,12 @@ import type {
   McpProfileId,
   NavTabId,
   NodeDeckSnapshot,
+  PendingApproval,
   ProjectActionType,
   RegisterScriptPayload,
   ThemeMode,
   ToastMessage,
+  WsEventEnvelope,
 } from './types/nodedeck';
 import {
   canProbeLocalhostSafely,
@@ -24,6 +26,7 @@ import { safeGetStorage, safeSetStorage } from './utils/storage';
 import { WindowTitleBar } from './components/layout/WindowTitleBar';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { ToastStack } from './components/layout/ToastStack';
+import { ApprovalBanner } from './components/layout/ApprovalBanner';
 import { CareerRadarStrip } from './modules/career/CareerRadarStrip';
 import { ControlTab } from './modules/control/ControlTab';
 import { ProjectsTab } from './modules/projects/ProjectsTab';
@@ -49,6 +52,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('control');
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [isSimulatingAgents, setIsSimulatingAgents] = useState(false);
   const stopSimulationRef = useRef<(() => void) | null>(null);
 
@@ -127,6 +131,79 @@ export default function App() {
       stopSimulationRef.current?.();
     };
   }, []);
+
+  // Subscribe to live WebSocket deltas when connected to LocalBackendAdapter
+  useEffect(() => {
+    if (!adapter.subscribeEvents) return;
+
+    const handleEvent = (envelope: WsEventEnvelope) => {
+      const { type, payload } = envelope;
+      if (type === 'snapshot' && payload.telemetry) {
+        setSnapshot(payload as NodeDeckSnapshot);
+        setPendingApprovals(payload.pendingApprovals ?? []);
+        return;
+      }
+      if (type === 'service_updated' && payload.services) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, services: payload.services ?? prev.services } : prev
+        );
+      } else if (type === 'mcp_updated' && payload.mcpServers) {
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, mcpServers: payload.mcpServers ?? prev.mcpServers }
+            : prev
+        );
+      } else if (type === 'idea_added' && payload.ideas) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, ideas: payload.ideas ?? prev.ideas } : prev
+        );
+      } else if (type === 'career_updated' && payload.careerTracks) {
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                careerTracks: payload.careerTracks ?? prev.careerTracks,
+                activeCareerTrackId:
+                  payload.activeCareerTrackId ?? prev.activeCareerTrackId,
+              }
+            : prev
+        );
+      } else if (type === 'idle_guard_updated' && payload.idleGuard) {
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, idleGuard: payload.idleGuard ?? prev.idleGuard }
+            : prev
+        );
+      } else if (type === 'agent_tick' && payload.agents) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, agents: payload.agents ?? prev.agents } : prev
+        );
+      } else if (type === 'approval_requested' && payload.approval) {
+        const nextApproval = payload.approval;
+        setPendingApprovals((prev) => [
+          nextApproval,
+          ...prev.filter((item) => item.id !== nextApproval.id),
+        ]);
+      } else if (type === 'approval_resolved' && payload.id) {
+        setPendingApprovals((prev) =>
+          prev.filter((item) => item.id !== payload.id)
+        );
+      }
+    };
+
+    return adapter.subscribeEvents(handleEvent);
+  }, [adapter]);
+
+  const handleResolveApproval = useCallback(
+    async (approvalId: string, approved: boolean) => {
+      const res = await adapter.resolveApproval(approvalId, approved);
+      setPendingApprovals((prev) =>
+        prev.filter((item) => item.id !== approvalId)
+      );
+      pushToast(approved ? 'success' : 'warn', res.message);
+    },
+    [adapter, pushToast]
+  );
 
   const handleReconnect = useCallback(async () => {
     setConnection((prev) => ({ ...prev, checking: true }));
@@ -410,6 +487,12 @@ export default function App() {
         runningServicesCount={runningServicesCount}
         activeAgentsCount={snapshot?.agents.activeAgentsCount ?? 0}
         inboxIdeasCount={inboxIdeasCount}
+      />
+
+      {/* Level 2 Pending Approval Banner (visible only when an agent awaits confirmation) */}
+      <ApprovalBanner
+        approvals={pendingApprovals}
+        onResolve={handleResolveApproval}
       />
 
       {/* Scrollable Main Content Pane */}
