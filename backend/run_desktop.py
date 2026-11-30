@@ -1,64 +1,280 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+from datetime import datetime
+import faulthandler
+import io
 import logging
 import os
+from pathlib import Path
+import socket
 import sys
 import threading
 import time
+import traceback
+from typing import Any, Callable, Optional, TextIO
 import urllib.error
 import urllib.request
-from pathlib import Path
-from typing import Optional
 
-# Ensure backend/ is importable regardless of current working directory
+# ---------------------------------------------------------------------------
+# EARLY BOOTSTRAP (runs BEFORE importing app, fastapi, uvicorn, or webview)
+# ---------------------------------------------------------------------------
 BACKEND_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BACKEND_DIR.parent
+DEFAULT_LAUNCHER_LOG_PATH = REPO_ROOT / "launcher_debug.log"
+
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.config import Settings
-from app.core.logging_config import configure_logging
-from app.desktop.hotkey import GlobalHotkeyListener
-from app.desktop.monitors import (
-    MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH,
-    clamp_window_rect,
-    enable_per_monitor_dpi_awareness,
-    enumerate_work_areas,
-)
-from app.desktop.single_instance import SingleInstanceGuard, signal_existing_instance
-from app.desktop.tray import NodeDeckTray
-from app.desktop.window import (
-    DesktopWindowController,
-    WindowBridgeApi,
-    resolve_webview2_storage_dir,
-)
-from app.main import create_app
+
+def _timestamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _stream_targets_file(stream: Optional[TextIO], target_path: Path) -> bool:
+    """Returns True if `stream` is already writing directly to `target_path`."""
+    if stream is None:
+        return False
+    try:
+        fd = stream.fileno()
+        if not target_path.exists():
+            return False
+        st_fd = os.fstat(fd)
+        st_path = os.stat(target_path)
+        return os.path.samestat(st_fd, st_path)
+    except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+        return False
+
+
+class BootDiagnostics:
+    """Manages pythonw stdout/stderr redirection, faulthandler, excepthooks, and flushed boot logs."""
+
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self._log_fp: Optional[TextIO] = None
+        self._lock = threading.Lock()
+        self._redirected_stdout = False
+        self._redirected_stderr = False
+        self._prev_excepthook = sys.excepthook
+        self._prev_threading_excepthook = getattr(threading, "excepthook", None)
+        self._faulthandler_enabled = False
+
+    def activate(self, *, install_hooks: bool = True) -> "BootDiagnostics":
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Open append line-buffered UTF-8 handle for defense-in-depth logging & faulthandler
+        self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
+
+        # Defense-in-depth for pythonw.exe where sys.stdout / sys.stderr are None
+        if sys.stdout is None:
+            sys.stdout = self._log_fp
+            self._redirected_stdout = True
+        if sys.stderr is None:
+            sys.stderr = self._log_fp
+            self._redirected_stderr = True
+
+        # Enable C-level crash / segfault / deadlock dumps into launcher_debug.log
+        try:
+            faulthandler.enable(file=self._log_fp, all_threads=True)
+            self._faulthandler_enabled = True
+        except (OSError, io.UnsupportedOperation, ValueError):
+            self._faulthandler_enabled = False
+
+        if install_hooks:
+            self._prev_excepthook = sys.excepthook
+            sys.excepthook = self._handle_sys_exception
+            if hasattr(threading, "excepthook"):
+                self._prev_threading_excepthook = threading.excepthook
+                threading.excepthook = self._handle_thread_exception
+
+        return self
+
+    def log(self, message: str) -> str:
+        line = f"[{_timestamp()}] {message}"
+        with self._lock:
+            stdout_is_same = _stream_targets_file(sys.stdout, self.log_path)
+            if self._log_fp is not None and not self._log_fp.closed:
+                try:
+                    self._log_fp.write(line + "\n")
+                    self._log_fp.flush()
+                except OSError:
+                    pass
+            # Also echo to console stdout only if it is NOT already the exact same log file
+            if (
+                sys.stdout is not None
+                and sys.stdout is not self._log_fp
+                and not stdout_is_same
+            ):
+                try:
+                    sys.stdout.write(line + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+        return line
+
+    def log_traceback(self, context: str, exc_info: Optional[tuple[Any, Any, Any]] = None) -> None:
+        if exc_info is not None:
+            formatted = "".join(traceback.format_exception(*exc_info)).rstrip()
+        else:
+            formatted = traceback.format_exc().rstrip()
+        self.log(f"[FATAL] {context}\n{formatted}")
+
+    def _handle_sys_exception(
+        self,
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: Any,
+    ) -> None:
+        self.log_traceback("Uncaught main-thread exception", (exc_type, exc_value, exc_tb))
+        if self._prev_excepthook is not None and self._prev_excepthook is not self._handle_sys_exception:
+            try:
+                self._prev_excepthook(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+
+    def _handle_thread_exception(self, args: Any) -> None:
+        thread_name = getattr(getattr(args, "thread", None), "name", "unknown")
+        self.log_traceback(
+            f"Uncaught exception in thread '{thread_name}'",
+            (args.exc_type, args.exc_value, args.exc_traceback),
+        )
+        if (
+            self._prev_threading_excepthook is not None
+            and self._prev_threading_excepthook is not self._handle_thread_exception
+        ):
+            try:
+                self._prev_threading_excepthook(args)
+            except Exception:
+                pass
+
+    def close(self, *, restore_hooks: bool = False) -> None:
+        if restore_hooks:
+            sys.excepthook = self._prev_excepthook
+            if hasattr(threading, "excepthook") and self._prev_threading_excepthook is not None:
+                threading.excepthook = self._prev_threading_excepthook
+        if self._faulthandler_enabled:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            self._faulthandler_enabled = False
+        if self._redirected_stdout and sys.stdout is self._log_fp:
+            sys.stdout = None
+        if self._redirected_stderr and sys.stderr is self._log_fp:
+            sys.stderr = None
+        if self._log_fp is not None and not self._log_fp.closed:
+            try:
+                self._log_fp.flush()
+                self._log_fp.close()
+            except OSError:
+                pass
+
+
+def configure_early_boot_diagnostics(
+    log_path: Optional[Path] = None,
+    *,
+    install_hooks: bool = True,
+) -> BootDiagnostics:
+    """Initializes early boot diagnostics, None stdout/stderr redirection, faulthandler, and hooks."""
+    resolved = log_path or DEFAULT_LAUNCHER_LOG_PATH
+    diag = BootDiagnostics(resolved)
+    return diag.activate(install_hooks=install_hooks)
+
+
+# Activate immediately at import time whenever invoked directly OR under pythonw.exe (None streams)
+_ACTIVE_DIAG: Optional[BootDiagnostics] = None
+if __name__ == "__main__" or sys.stdout is None or sys.stderr is None:
+    _ACTIVE_DIAG = configure_early_boot_diagnostics(DEFAULT_LAUNCHER_LOG_PATH)
 
 logger = logging.getLogger("nodedeck.desktop")
 
 
-def _wait_for_health(health_url: str, timeout_seconds: float = 12.0) -> bool:
-    """Polls local FastAPI /api/health until responsive or timeout expires."""
+def show_native_error_dialog(
+    message: str = "Error al iniciar NodeDeck. Revisa launcher_debug.log en la raíz del proyecto.",
+    title: str = "NodeDeck",
+) -> bool:
+    """Shows a native Win32 MessageBoxW error dialog when running on Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        MB_OK = 0x00000000
+        MB_ICONERROR = 0x00000010
+        user32.MessageBoxW(0, message, title, MB_OK | MB_ICONERROR)
+        return True
+    except Exception:
+        return False
+
+
+def inspect_port_availability(host: str, port: int) -> dict[str, Any]:
+    """Checks whether `host:port` can be bound; if occupied, resolves owning PID and process name."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((host, port))
+        return {"available": True, "pid": None, "processName": None, "error": None}
+    except OSError as exc:
+        owner_pid: Optional[int] = None
+        owner_name: Optional[str] = None
+        try:
+            import psutil
+
+            for conn in psutil.net_connections(kind="inet"):
+                laddr = getattr(conn, "laddr", None)
+                if laddr and getattr(laddr, "port", None) == port and conn.status in ("LISTEN", "NONE"):
+                    owner_pid = conn.pid
+                    if owner_pid:
+                        try:
+                            owner_name = psutil.Process(owner_pid).name()
+                        except Exception:
+                            owner_name = None
+                    break
+        except Exception:
+            pass
+        return {
+            "available": False,
+            "pid": owner_pid,
+            "processName": owner_name,
+            "error": str(exc),
+        }
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _wait_for_health(
+    health_url: str,
+    timeout_seconds: float = 12.0,
+    server_thread: Optional["_UvicornThread"] = None,
+) -> tuple[bool, Optional[str]]:
+    """Polls local FastAPI /api/health until responsive, server thread crashes, or timeout expires."""
     deadline = time.monotonic() + timeout_seconds
+    last_error: Optional[str] = None
     while time.monotonic() < deadline:
+        if server_thread is not None and server_thread.startup_error is not None:
+            return (False, f"Uvicorn crashed during startup: {server_thread.startup_error!r}")
         try:
             req = urllib.request.Request(health_url, method="GET")
             with urllib.request.urlopen(req, timeout=0.6) as resp:
                 if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, TimeoutError, OSError):
+                    return (True, None)
+                last_error = f"HTTP {resp.status}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = str(exc)
             time.sleep(0.15)
-    return False
+    return (False, f"Timed out after {timeout_seconds:.1f}s (last_error={last_error})")
 
 
 class _UvicornThread:
     """Runs uvicorn.Server cleanly inside a dedicated daemon thread."""
 
-    def __init__(self, app: object, host: str, port: int) -> None:
+    def __init__(self, app: object, host: str, port: int, diag: Optional[BootDiagnostics] = None) -> None:
         import uvicorn
 
+        self._diag = diag
         config = uvicorn.Config(
             app=app,
             host=host,
@@ -69,6 +285,7 @@ class _UvicornThread:
         )
         self.server = uvicorn.Server(config)
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.startup_error: Optional[BaseException] = None
         # Prevent uvicorn from installing signal handlers on a non-main thread.
         self.server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._thread = threading.Thread(
@@ -83,6 +300,10 @@ class _UvicornThread:
         self.loop = loop
         try:
             loop.run_until_complete(self.server.serve())
+        except BaseException as exc:
+            self.startup_error = exc
+            if self._diag is not None:
+                self._diag.log_traceback("Uvicorn background thread exited with error")
         finally:
             loop.close()
 
@@ -94,203 +315,354 @@ class _UvicornThread:
         self._thread.join(timeout=timeout)
 
 
-def main() -> int:
-    # 1. Single-instance guard before booting backend or UI.
-    guard = SingleInstanceGuard()
-    if not guard.acquire():
+def log_boot_milestone_1(diag: BootDiagnostics, dist_index_path: Optional[Path] = None) -> None:
+    """Logs [BOOT 1/6] environment, sys.path, and dist/index.html presence."""
+    resolved_dist_index = dist_index_path or (REPO_ROOT / "dist" / "index.html")
+    py_ver = sys.version.replace("\n", " ")
+    diag.log(
+        "[BOOT 1/6] Python environment | "
+        f"executable={sys.executable} | version={py_ver} | "
+        f"cwd={os.getcwd()} | sys.path={sys.path[:6]} | "
+        f"dist_index={resolved_dist_index} (exists={resolved_dist_index.is_file()})"
+    )
+
+
+def main(
+    *,
+    diag: Optional[BootDiagnostics] = None,
+    error_dialog_fn: Callable[[str, str], bool] = show_native_error_dialog,
+) -> int:
+    global _ACTIVE_DIAG
+
+    owned_diag = False
+    if diag is None:
+        if _ACTIVE_DIAG is None:
+            _ACTIVE_DIAG = configure_early_boot_diagnostics(DEFAULT_LAUNCHER_LOG_PATH)
+            owned_diag = True
+        diag = _ACTIVE_DIAG
+
+    window_opened = False
+    guard: Any = None
+    server_thread: Optional[_UvicornThread] = None
+
+    try:
+        # [BOOT 1/6] Early Python runtime & dist check BEFORE importing app/fastapi/uvicorn/webview
+        log_boot_milestone_1(diag)
+
+        from app.config import Settings
+        from app.core.logging_config import configure_logging
+        from app.desktop.hotkey import GlobalHotkeyListener
+        from app.desktop.monitors import (
+            MIN_WINDOW_HEIGHT,
+            MIN_WINDOW_WIDTH,
+            clamp_window_rect,
+            enable_per_monitor_dpi_awareness,
+            enumerate_work_areas,
+        )
+        from app.desktop.single_instance import SingleInstanceGuard, signal_existing_instance
+        from app.desktop.tray import NodeDeckTray
+        from app.desktop.window import (
+            DesktopWindowController,
+            WindowBridgeApi,
+            resolve_webview2_storage_dir,
+        )
+        from app.main import create_app
+
         cfg = Settings()
-        signal_existing_instance(host=cfg.host, port=cfg.port)
-        return 0
 
-    # 2. Configure rotating logs (console suppressed under pythonw.exe).
-    has_console = sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
-    log_path = configure_logging(console=has_console)
-    logger.info("Iniciando NodeDeck Desktop (log: %s)", log_path)
+        # [BOOT 2/6] Single-instance mutex check
+        guard = SingleInstanceGuard()
+        lock_acquired = guard.acquire()
+        if not lock_acquired:
+            existing_pid = guard.read_existing_pid()
+            base_url = f"http://{cfg.host}:{cfg.port}"
+            focus_ok = signal_existing_instance(base_url=base_url)
+            diag.log(
+                "[BOOT 2/6] Single-instance mutex | "
+                f"mutex={guard.mutex_name} | acquired=False | "
+                f"existing_pid={existing_pid} | focus_signal_ok={focus_ok} ({base_url}/api/window/focus)"
+            )
+            return 0
 
-    # 3. Enable Per-Monitor DPI Awareness v2 before computing work areas / window size.
-    enable_per_monitor_dpi_awareness()
-
-    cfg = Settings()
-    dist_dir = cfg.resolve_dist_dir()
-    app = create_app(
-        settings=cfg,
-        start_watchers=True,
-        dist_dir=dist_dir,
-        enable_logging=False,
-    )
-
-    base_url = f"http://{cfg.host}:{cfg.port}"
-    health_url = f"{base_url}/api/health"
-
-    # Decide frontend URL: same-origin dist/ by default, Vite fallback only if dist/ absent.
-    if getattr(app.state, "serving_static_dist", False):
-        target_url = base_url
-    else:
-        target_url = os.environ.get("NODEDECK_DEV_URL", "http://127.0.0.1:5173")
-        logger.warning(
-            "No se encontró dist/ compilado en %s. Usando URL de desarrollo %s",
-            dist_dir,
-            target_url,
+        diag.log(
+            "[BOOT 2/6] Single-instance mutex | "
+            f"mutex={guard.mutex_name} | acquired=True | pid={os.getpid()}"
         )
 
-    server_thread = _UvicornThread(app, host=cfg.host, port=cfg.port)
-    server_thread.start()
+        # Configure rotating application logs (console safe even under pythonw.exe)
+        has_console = (
+            sys.stdout is not None
+            and hasattr(sys.stdout, "isatty")
+            and bool(sys.stdout.isatty())
+        )
+        log_path = configure_logging(console=has_console)
+        logger.info("Iniciando NodeDeck Desktop (log: %s)", log_path)
 
-    if not _wait_for_health(health_url, timeout_seconds=12.0):
-        logger.error("El servidor FastAPI local no respondió en %s", health_url)
-        server_thread.stop(timeout=5.0)
-        guard.release()
-        return 1
-
-    import webview
-
-    runtime = app.state.runtime
-
-    def _persist_bounds(x: int, y: int, width: int, height: int) -> None:
-        loop = server_thread.loop
-        if loop is not None and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(
-                runtime.runtime_settings.save_window_bounds(x, y, width, height),
-                loop,
+        # [BOOT 3/6] Port availability check (127.0.0.1:8765)
+        port_info = inspect_port_availability(cfg.host, cfg.port)
+        diag.log(
+            "[BOOT 3/6] Port availability | "
+            f"address={cfg.host}:{cfg.port} | available={port_info['available']} | "
+            f"occupying_pid={port_info['pid']} | process={port_info['processName']}"
+        )
+        if not port_info["available"]:
+            raise RuntimeError(
+                f"El puerto {cfg.host}:{cfg.port} ya está ocupado "
+                f"(pid={port_info['pid']}, proceso={port_info['processName']}, detalle={port_info['error']})."
             )
 
-    controller = DesktopWindowController(
-        url=target_url,
-        on_bounds_changed=_persist_bounds,
-    )
-    dock = controller.compute_current_dock()
-    init_x, init_y, init_w, init_h = dock.x, dock.y, dock.width, dock.height
+        # Enable Per-Monitor DPI Awareness v2 before computing work areas / window size.
+        dpi_ok = enable_per_monitor_dpi_awareness()
 
-    # Restore previously saved user window bounds if valid & visible on connected monitors.
-    if server_thread.loop is not None and not server_thread.loop.is_closed():
-        try:
-            saved_fut = asyncio.run_coroutine_threadsafe(
-                runtime.runtime_settings.load_window_bounds(),
-                server_thread.loop,
+        # [BOOT 4/6] FastAPI / uvicorn background thread startup & /api/health readiness
+        dist_dir = cfg.resolve_dist_dir()
+        app = create_app(
+            settings=cfg,
+            start_watchers=True,
+            dist_dir=dist_dir,
+            enable_logging=False,
+        )
+
+        base_url = f"http://{cfg.host}:{cfg.port}"
+        health_url = f"{base_url}/api/health"
+        serving_dist = bool(getattr(app.state, "serving_static_dist", False))
+
+        if serving_dist:
+            target_url = base_url
+        else:
+            target_url = os.environ.get("NODEDECK_DEV_URL", "http://127.0.0.1:5173")
+            logger.warning(
+                "No se encontró dist/ compilado en %s. Usando URL de desarrollo %s",
+                dist_dir,
+                target_url,
             )
-            saved = saved_fut.result(timeout=1.5)
-            if saved is not None:
-                init_x, init_y, init_w, init_h = clamp_window_rect(
-                    saved["x"],
-                    saved["y"],
-                    saved["width"],
-                    saved["height"],
-                    enumerate_work_areas(),
+
+        t0 = time.monotonic()
+        diag.log(
+            "[BOOT 4/6] Starting FastAPI/uvicorn thread | "
+            f"base_url={base_url} | target_url={target_url} | serving_static_dist={serving_dist}"
+        )
+        server_thread = _UvicornThread(app, host=cfg.host, port=cfg.port, diag=diag)
+        server_thread.start()
+
+        health_ok, health_err = _wait_for_health(
+            health_url,
+            timeout_seconds=12.0,
+            server_thread=server_thread,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        diag.log(
+            "[BOOT 4/6] FastAPI /api/health result | "
+            f"ready={health_ok} | elapsed_ms={elapsed_ms} | error={health_err}"
+        )
+        if not health_ok:
+            raise RuntimeError(
+                f"El servidor FastAPI local no respondió en {health_url}: {health_err}"
+            )
+
+        # [BOOT 5/6] Win32 monitor enumeration, DPI scale, and computed target geometry
+        monitors = enumerate_work_areas()
+        monitor_summary = [
+            f"({m.left},{m.top},{m.width}x{m.height},dpi={m.dpi_x},scale={m.scale_factor:.2f},primary={m.is_primary})"
+            for m in monitors
+        ]
+
+        runtime = app.state.runtime
+
+        def _persist_bounds(x: int, y: int, width: int, height: int) -> None:
+            loop = server_thread.loop if server_thread is not None else None
+            if loop is not None and not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    runtime.runtime_settings.save_window_bounds(x, y, width, height),
+                    loop,
                 )
-        except Exception:
-            pass
 
-    controller.set_initial_normal_bounds(init_x, init_y, init_w, init_h)
-    js_api = WindowBridgeApi(controller)
+        controller = DesktopWindowController(
+            url=target_url,
+            on_bounds_changed=_persist_bounds,
+        )
+        dock = controller.compute_current_dock()
+        init_x, init_y, init_w, init_h = dock.x, dock.y, dock.width, dock.height
+        restored_saved = False
 
-    # Wire single-instance wake endpoint (/api/window/focus) -> native focus.
-    def _on_wake_focus() -> bool:
-        controller.show_and_focus()
-        return True
+        if server_thread.loop is not None and not server_thread.loop.is_closed():
+            try:
+                saved_fut = asyncio.run_coroutine_threadsafe(
+                    runtime.runtime_settings.load_window_bounds(),
+                    server_thread.loop,
+                )
+                saved = saved_fut.result(timeout=1.5)
+                if saved is not None:
+                    init_x, init_y, init_w, init_h = clamp_window_rect(
+                        saved["x"],
+                        saved["y"],
+                        saved["width"],
+                        saved["height"],
+                        monitors,
+                    )
+                    restored_saved = True
+            except Exception as exc:
+                diag.log(f"[BOOT 5/6] Warning loading saved window bounds: {exc}")
 
-    runtime.set_window_focus_callback(_on_wake_focus)
+        diag.log(
+            "[BOOT 5/6] Monitors & window geometry | "
+            f"dpi_aware={dpi_ok} | monitors_count={len(monitors)} | "
+            f"monitors={monitor_summary} | "
+            f"target_rect=(x={init_x}, y={init_y}, w={init_w}, h={init_h}) | "
+            f"strategy={dock.strategy} | restored_saved={restored_saved}"
+        )
 
-    window = webview.create_window(
-        title="NodeDeck",
-        url=target_url,
-        js_api=js_api,
-        x=init_x,
-        y=init_y,
-        width=init_w,
-        height=init_h,
-        min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-        frameless=True,
-        easy_drag=False,
-        resizable=True,
-        background_color="#09080C",
-    )
-    controller.attach_window(window)
+        controller.set_initial_normal_bounds(init_x, init_y, init_w, init_h)
+        js_api = WindowBridgeApi(controller)
 
-    shutdown_once = threading.Event()
-    tray: Optional[NodeDeckTray] = None
-    hotkey: Optional[GlobalHotkeyListener] = None
+        def _on_wake_focus() -> bool:
+            controller.show_and_focus()
+            return True
 
-    def _request_exit() -> None:
-        if shutdown_once.is_set():
-            return
-        shutdown_once.set()
-        logger.info("Solicitud de salida recibida desde bandeja del sistema.")
-        controller.destroy()
+        runtime.set_window_focus_callback(_on_wake_focus)
 
-    def _on_closing() -> bool:
-        if not shutdown_once.is_set():
-            controller.hide_to_tray()
-            return False
-        return True
+        # [BOOT 6/6] pywebview creation & pystray startup
+        import webview
 
-    def _on_moved(x: int, y: int) -> None:
+        gui_backend = "edgechromium" if os.name == "nt" else None
+        storage_dir = resolve_webview2_storage_dir()
+        diag.log(
+            "[BOOT 6/6] Creating pywebview window | "
+            f"gui={gui_backend} | url={target_url} | storage_dir={storage_dir}"
+        )
+
+        window = webview.create_window(
+            title="NodeDeck",
+            url=target_url,
+            js_api=js_api,
+            x=init_x,
+            y=init_y,
+            width=init_w,
+            height=init_h,
+            min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            frameless=True,
+            easy_drag=False,
+            resizable=True,
+            background_color="#09080C",
+        )
+        controller.attach_window(window)
+
+        shutdown_once = threading.Event()
+        tray: Optional[NodeDeckTray] = None
+        hotkey: Optional[GlobalHotkeyListener] = None
+
+        def _request_exit() -> None:
+            if shutdown_once.is_set():
+                return
+            shutdown_once.set()
+            logger.info("Solicitud de salida recibida desde bandeja del sistema.")
+            controller.destroy()
+
+        def _on_closing() -> bool:
+            if not shutdown_once.is_set():
+                controller.hide_to_tray()
+                return False
+            return True
+
+        def _on_moved(x: int, y: int) -> None:
+            try:
+                w = int(getattr(window, "width", init_w))
+                h = int(getattr(window, "height", init_h))
+                controller.record_user_bounds(int(x), int(y), w, h)
+            except Exception:
+                pass
+
+        def _on_resized(width: int, height: int) -> None:
+            try:
+                x = int(getattr(window, "x", init_x))
+                y = int(getattr(window, "y", init_y))
+                controller.record_user_bounds(x, y, int(width), int(height))
+            except Exception:
+                pass
+
         try:
-            w = int(getattr(window, "width", init_w))
-            h = int(getattr(window, "height", init_h))
-            controller.record_user_bounds(int(x), int(y), w, h)
+            window.events.closing += _on_closing
+            window.events.moved += _on_moved
+            window.events.resized += _on_resized
         except Exception:
             pass
 
-    def _on_resized(width: int, height: int) -> None:
+        icon_candidate = REPO_ROOT / "assets" / "nodedeck.ico"
+        tray = NodeDeckTray(
+            on_toggle_visibility=controller.toggle_visibility,
+            on_redock=lambda: controller.redock_top_vertical(),
+            on_exit=_request_exit,
+            icon_path=icon_candidate if icon_candidate.is_file() else None,
+        )
+        hotkey = GlobalHotkeyListener(on_trigger=controller.toggle_visibility)
+
+        def _on_webview_ready() -> None:
+            nonlocal window_opened
+            window_opened = True
+            frame_ok = controller.configure_native_frame()
+            tray_ok = tray.start()
+            hotkey_ok = hotkey.start()
+            diag.log(
+                "[BOOT 6/6] pywebview ready & pystray started | "
+                f"native_frame={frame_ok} | tray_started={tray_ok} | hotkey_started={hotkey_ok} | "
+                f"rect=({init_x},{init_y},{init_w}x{init_h})"
+            )
+            logger.info(
+                "Ventana lista en x=%s y=%s (%sx%s, estrategia base=%s)",
+                init_x,
+                init_y,
+                init_w,
+                init_h,
+                dock.strategy,
+            )
+
         try:
-            x = int(getattr(window, "x", init_x))
-            y = int(getattr(window, "y", init_y))
-            controller.record_user_bounds(x, y, int(width), int(height))
-        except Exception:
-            pass
+            webview.start(
+                func=_on_webview_ready,
+                gui=gui_backend,
+                debug=False,
+                private_mode=False,
+                storage_path=str(storage_dir),
+            )
+        finally:
+            diag.log("[SHUTDOWN] Starting clean desktop shutdown sequence...")
+            logger.info("Iniciando secuencia de cierre limpio de NodeDeck Desktop...")
+            if hotkey is not None:
+                hotkey.stop()
+            if tray is not None:
+                tray.stop()
 
-    try:
-        window.events.closing += _on_closing
-        window.events.moved += _on_moved
-        window.events.resized += _on_resized
+            if server_thread is not None:
+                server_thread.stop(timeout=12.0)
+            controller.destroy()
+            if guard is not None:
+                guard.release()
+            diag.log("[SHUTDOWN] NodeDeck Desktop exited cleanly.")
+            logger.info("NodeDeck Desktop cerrado limpiamente.")
+
+        return 0
     except Exception:
-        pass
-
-    icon_candidate = REPO_ROOT / "assets" / "nodedeck.ico"
-    tray = NodeDeckTray(
-        on_toggle_visibility=controller.toggle_visibility,
-        on_redock=lambda: controller.redock_top_vertical(),
-        on_exit=_request_exit,
-        icon_path=icon_candidate if icon_candidate.is_file() else None,
-    )
-    hotkey = GlobalHotkeyListener(on_trigger=controller.toggle_visibility)
-
-    def _on_webview_ready() -> None:
-        controller.configure_native_frame()
-        tray.start()
-        hotkey.start()
-        logger.info(
-            "Ventana lista en x=%s y=%s (%sx%s, estrategia base=%s)",
-            init_x,
-            init_y,
-            init_w,
-            init_h,
-            dock.strategy,
-        )
-
-    storage_dir = resolve_webview2_storage_dir()
-
-    try:
-        webview.start(
-            func=_on_webview_ready,
-            gui="edgechromium" if os.name == "nt" else None,
-            debug=False,
-            private_mode=False,
-            storage_path=str(storage_dir),
-        )
+        diag.log_traceback("Fatal error during NodeDeck Desktop boot")
+        if server_thread is not None:
+            try:
+                server_thread.stop(timeout=5.0)
+            except Exception:
+                pass
+        if guard is not None:
+            try:
+                guard.release()
+            except Exception:
+                pass
+        if not window_opened:
+            error_dialog_fn(
+                "Error al iniciar NodeDeck. Revisa launcher_debug.log en la raíz del proyecto.",
+                "NodeDeck",
+            )
+        return 1
     finally:
-        logger.info("Iniciando secuencia de cierre limpio de NodeDeck Desktop...")
-        if hotkey is not None:
-            hotkey.stop()
-        if tray is not None:
-            tray.stop()
-
-        server_thread.stop(timeout=12.0)
-        controller.destroy()
-        guard.release()
-        logger.info("NodeDeck Desktop cerrado limpiamente.")
-
-    return 0
+        if owned_diag:
+            diag.close(restore_hooks=True)
+            _ACTIVE_DIAG = None
 
 
 if __name__ == "__main__":

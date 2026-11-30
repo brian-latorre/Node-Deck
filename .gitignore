@@ -4,5 +4,6 @@ dist/
 coverage/
 .DS_Store
 *.log
+launcher_debug.log
 .env*
 !.env.example

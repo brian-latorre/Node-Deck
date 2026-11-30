@@ -28,15 +28,41 @@ class SingleInstanceGuard:
         self._lock_path = lock_file or (
             Path(tempfile.gettempdir()) / f"{mutex_name.replace(chr(92), '_')}.lock"
         )
+        self._pid_path = self._lock_path.with_suffix(".pid")
         self.acquired = False
+
+    def read_existing_pid(self) -> Optional[int]:
+        """Returns the PID recorded by an active NodeDeck instance, if available."""
+        try:
+            raw = self._pid_path.read_text(encoding="utf-8").strip()
+            return int(raw) if raw else None
+        except (OSError, ValueError):
+            return None
+
+    def _write_pid_file(self) -> None:
+        try:
+            self._pid_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pid_path.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _remove_pid_file(self) -> None:
+        try:
+            if self._pid_path.exists():
+                current = self.read_existing_pid()
+                if current is None or current == os.getpid():
+                    self._pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def acquire(self) -> bool:
         if self.acquired:
             return True
 
-        if os.name == "nt":
-            return self._acquire_windows()
-        return self._acquire_posix()
+        acquired = self._acquire_windows() if os.name == "nt" else self._acquire_posix()
+        if acquired:
+            self._write_pid_file()
+        return acquired
 
     def _acquire_windows(self) -> bool:
         import ctypes
@@ -88,6 +114,8 @@ class SingleInstanceGuard:
         if not self.acquired:
             return
 
+        self._remove_pid_file()
+
         if os.name == "nt" and self._handle is not None:
             import ctypes
             from ctypes import wintypes
@@ -125,11 +153,15 @@ class SingleInstanceGuard:
 
 
 def signal_existing_instance(
-    base_url: str = "http://127.0.0.1:8765",
+    base_url: Optional[str] = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
     timeout_seconds: float = 1.5,
 ) -> bool:
     """Wake and focus the already-running NodeDeck instance via local loopback API."""
-    url = f"{base_url.rstrip('/')}/api/window/focus"
+    resolved_base = (base_url or f"http://{host}:{port}").rstrip("/")
+    url = f"{resolved_base}/api/window/focus"
     req = urllib.request.Request(
         url,
         data=b"{}",
