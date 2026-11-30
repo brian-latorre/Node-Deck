@@ -31,7 +31,7 @@ interface McpSwitcherSectionProps {
   onCreateProfile: (label: string, serverIds: string[]) => void;
   onDeleteProfile: (profileId: string) => void;
   onSafeRestartClient: () => void;
-  onToggleSimulatedLock: () => void;
+  onToggleLockOverride: () => void;
   onOpenSettings: () => void;
 }
 
@@ -46,7 +46,7 @@ export function McpSwitcherSection({
   onCreateProfile,
   onDeleteProfile,
   onSafeRestartClient,
-  onToggleSimulatedLock,
+  onToggleLockOverride,
   onOpenSettings,
 }: McpSwitcherSectionProps) {
   const [addingProfile, setAddingProfile] = useState(false);
@@ -108,7 +108,7 @@ export function McpSwitcherSection({
           </button>
         </div>
 
-        {/* Editable profile pills */}
+        {/* Editable profile pills with fluid spring highlight */}
         <div className="px-4 py-2.5 border-b border-[var(--nd-border)] space-y-2">
           <div className="flex items-center gap-1.5 flex-wrap">
             {profiles.map((profile) => {
@@ -121,20 +121,27 @@ export function McpSwitcherSection({
                   <button
                     type="button"
                     onClick={() => onApplyProfile(profile.id)}
-                    className={`h-7 px-3 rounded-full text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] ${
+                    className={`relative h-7 px-3 rounded-full text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] ${
                       isActive
-                        ? 'border-transparent nd-cta-gradient font-semibold'
+                        ? 'border-transparent text-[var(--nd-cta-fg)] font-semibold'
                         : 'border-[var(--nd-border)] bg-[var(--nd-bg)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
                     }`}
                   >
-                    {profile.label}
+                    {isActive && (
+                      <motion.span
+                        layoutId="nodedeck-mcp-profile-active"
+                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                        className="absolute inset-0 rounded-full nd-cta-gradient"
+                      />
+                    )}
+                    <span className="relative z-10">{profile.label}</span>
                   </button>
                   {managingProfiles && (
                     <button
                       type="button"
                       onClick={() => onDeleteProfile(profile.id)}
                       aria-label={`Eliminar perfil ${profile.label}`}
-                      className="w-6 h-6 rounded-full text-[var(--nd-fg-subtle)] hover:text-[var(--nd-err)] flex items-center justify-center cursor-pointer"
+                      className="w-6 h-6 rounded-full text-[var(--nd-fg-subtle)] hover:text-[var(--status-danger)] flex items-center justify-center cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -175,6 +182,7 @@ export function McpSwitcherSection({
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: 'auto' }}
                 exit={{ opacity: 0, height: 0 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
                 onSubmit={handleSaveProfile}
                 className="flex items-center gap-1.5 overflow-hidden pt-1"
               >
@@ -271,7 +279,7 @@ export function McpSwitcherSection({
         )}
       </div>
 
-      {/* Safe Restart Footer */}
+      {/* Safe Restart Footer + Manual Lock Override */}
       <div className="p-4 border-t border-[var(--nd-border)] bg-[var(--nd-surface-muted)]/55 rounded-b-2xl space-y-2">
         <button
           type="button"
@@ -279,7 +287,7 @@ export function McpSwitcherSection({
           disabled={isRestartLocked}
           className={`w-full h-9 px-3 rounded-full text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] ${
             isRestartLocked
-              ? 'border border-amber-500/40 bg-amber-500/10 text-[var(--nd-warn)] cursor-not-allowed'
+              ? 'border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[var(--status-warn)] cursor-not-allowed'
               : 'nd-cta-gradient'
           }`}
         >
@@ -296,30 +304,29 @@ export function McpSwitcherSection({
           )}
         </button>
 
-        {connectionMode === 'mock' && (
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-[var(--nd-fg-subtle)] font-mono">
-              {isRestartLocked ? 'Sesión activa' : 'Listo para reiniciar'}
-            </span>
-            <button
-              type="button"
-              onClick={onToggleSimulatedLock}
-              className="h-6 px-2.5 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] text-[10.5px] font-mono text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
-            >
-              {isRestartLocked ? (
-                <>
-                  <Unlock className="w-3 h-3" />
-                  <span>Liberar</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-3 h-3" />
-                  <span>Simular</span>
-                </>
-              )}
-            </button>
-          </div>
-        )}
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <span className="text-[var(--nd-fg-subtle)] font-mono">
+            {isRestartLocked ? 'MCP o tarea activa' : 'Listo para reiniciar'}
+          </span>
+          <button
+            type="button"
+            onClick={onToggleLockOverride}
+            title="Override manual del bloqueo de reinicio"
+            className="h-6 px-2.5 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] text-[10.5px] font-mono text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+          >
+            {isRestartLocked ? (
+              <>
+                <Unlock className="w-3 h-3" />
+                <span>Liberar</span>
+              </>
+            ) : (
+              <>
+                <Lock className="w-3 h-3" />
+                <span>{connectionMode === 'mock' ? 'Simular' : 'Bloquear'}</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
     </section>
   );

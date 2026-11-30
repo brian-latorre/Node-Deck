@@ -124,6 +124,16 @@ class NodeDeckMcpToolkit:
             "streakDays": active["streakDays"],
         }
 
+    async def scan_storage(self) -> dict[str, Any]:
+        data = await self.bus.execute("scan_storage", {}, actor="agent")
+        disk = data.get("disk") or {}
+        jellyfin = data.get("jellyfin") or {}
+        return {
+            "freeGb": disk.get("freeGb", 0.0),
+            "reclaimableMbByCategory": data.get("reclaimableMbByCategory", {}),
+            "jellyfinActiveStreams": int(jellyfin.get("activeStreams", 0)),
+        }
+
     # ---- Level 1: Autonomous Reversible ----
     async def start_service(self, service_id: str) -> dict[str, Any]:
         svc = await self.bus.execute(
@@ -198,6 +208,36 @@ class NodeDeckMcpToolkit:
             "milestone": updated["currentMilestone"],
         }
 
+    async def clean_safe_caches(
+        self,
+        categories: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        requested = categories if categories is not None else ["media_caches", "safe_temps"]
+        safe_only = [c for c in requested if c in ("media_caches", "safe_temps")]
+        if any(c == "dev_artifacts" for c in requested):
+            return {
+                "ok": False,
+                "denied": True,
+                "reason": "dev_artifacts requiere aprobación explícita Nivel 2 desde la interfaz.",
+            }
+        if not safe_only:
+            safe_only = ["media_caches", "safe_temps"]
+        res = await self.bus.execute(
+            "clean_storage",
+            {
+                "categories": safe_only,
+                "confirm_dev_artifacts": False,
+                "include_jellyfin": True,
+            },
+            actor="agent",
+        )
+        return {
+            "ok": bool(res.get("ok", True)),
+            "freedMb": res.get("freedMb", 0.0),
+            "deletedCount": int(res.get("deletedCount", 0)),
+            "skippedCount": int(res.get("skippedCount", 0)),
+        }
+
     # ---- Level 2: Guarded (Requires UI Approval) ----
     async def request_mcp_profile_switch(self, profile_id: str) -> dict[str, Any]:
         try:
@@ -233,12 +273,14 @@ def build_fastmcp_server(command_bus: CommandBus) -> tuple[FastMCP, NodeDeckMcpT
     mcp.tool()(toolkit.get_mcp_status)
     mcp.tool()(toolkit.get_telemetry_summary)
     mcp.tool()(toolkit.get_career_status)
+    mcp.tool()(toolkit.scan_storage)
     mcp.tool()(toolkit.start_service)
     mcp.tool()(toolkit.stop_service)
     mcp.tool()(toolkit.restart_service)
     mcp.tool()(toolkit.register_script_draft)
     mcp.tool()(toolkit.capture_idea)
     mcp.tool()(toolkit.complete_career_step)
+    mcp.tool()(toolkit.clean_safe_caches)
     mcp.tool()(toolkit.request_mcp_profile_switch)
     mcp.tool()(toolkit.request_client_restart)
 

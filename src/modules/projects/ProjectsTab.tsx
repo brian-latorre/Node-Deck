@@ -1,6 +1,10 @@
 import { useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import {
+  BookmarkCheck,
+  Check,
   Code2,
+  Copy,
   FolderOpen,
   GitBranch,
   Play,
@@ -21,6 +25,8 @@ import { TextInput } from '../../components/ui/TextInput';
 interface ProjectsTabProps {
   projects: ProjectEntry[];
   onProjectAction: (projectId: string, action: ProjectActionType) => void;
+  onCopyProjectContext: (projectId: string) => Promise<void>;
+  onCreateProjectCheckpoint: (projectId: string) => Promise<void>;
 }
 
 const ALL_ENV_OPTIONS: Array<{ id: ProjectEnvFilter; label: string }> = [
@@ -37,10 +43,17 @@ const ALL_STACK_OPTIONS: TechStackTag[] = [
   'Minecraft/Packwiz',
 ];
 
-export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
+export function ProjectsTab({
+  projects,
+  onProjectAction,
+  onCopyProjectContext,
+  onCreateProjectCheckpoint,
+}: ProjectsTabProps) {
   const [envFilter, setEnvFilter] = useState<ProjectEnvFilter>('all');
   const [stackFilter, setStackFilter] = useState<TechStackTag | 'all'>('all');
   const [query, setQuery] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [checkpointingId, setCheckpointingId] = useState<string | null>(null);
 
   // Smart dynamic filters: only show env/stack pills matching >= 1 project
   const availableEnvs = useMemo(() => {
@@ -86,6 +99,24 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
     setQuery('');
   };
 
+  const handleCopyContextClick = async (projectId: string) => {
+    await onCopyProjectContext(projectId);
+    setCopiedId(projectId);
+    setTimeout(() => {
+      setCopiedId((prev) => (prev === projectId ? null : prev));
+    }, 1600);
+  };
+
+  const handleCheckpointClick = async (projectId: string) => {
+    if (checkpointingId === projectId) return;
+    setCheckpointingId(projectId);
+    try {
+      await onCreateProjectCheckpoint(projectId);
+    } finally {
+      setCheckpointingId(null);
+    }
+  };
+
   const renderGroup = (title: string, rootPath: string, items: ProjectEntry[]) => {
     if (items.length === 0) return null;
 
@@ -106,97 +137,138 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {items.map((project) => (
-            <article
-              key={project.id}
-              className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-3.5 flex flex-col justify-between gap-2.5 hover:border-[var(--nd-border-strong)] transition-colors"
-            >
-              <div className="space-y-1.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h3 className="text-xs font-semibold text-[var(--nd-fg)] truncate">
-                      {project.name}
-                    </h3>
-                    <div className="mt-0.5 text-[11px] text-[var(--nd-fg-muted)] flex items-center gap-1.5 flex-wrap">
-                      {project.stack.map((tech, idx) => (
-                        <span
-                          key={tech}
-                          className="inline-flex items-center gap-1.5"
-                        >
-                          {idx > 0 && <span aria-hidden="true">·</span>}
-                          <span>{tech}</span>
+          {items.map((project) => {
+            const isCopied = copiedId === project.id;
+            const isCheckpointing = checkpointingId === project.id;
+
+            return (
+              <article
+                key={project.id}
+                className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-3.5 flex flex-col justify-between gap-2.5 hover:border-[var(--nd-border-strong)] transition-colors"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-semibold text-[var(--nd-fg)] truncate">
+                        {project.name}
+                      </h3>
+                      <div className="mt-0.5 text-[11px] text-[var(--nd-fg-muted)] flex items-center gap-1.5 flex-wrap">
+                        {project.stack.map((tech, idx) => (
+                          <span
+                            key={tech}
+                            className="inline-flex items-center gap-1.5"
+                          >
+                            {idx > 0 && <span aria-hidden="true">·</span>}
+                            <span>{tech}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {project.activePort !== null && (
+                        <span className="font-mono text-[11px] font-semibold tabular-nums text-[var(--status-ok)]">
+                          :{project.activePort}
                         </span>
-                      ))}
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyContextClick(project.id)}
+                        title="Copiar contexto Markdown mínimo para IA"
+                        aria-label={`Copiar contexto de ${project.name}`}
+                        className="h-6 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:border-[var(--nd-accent-border)] text-[10.5px] font-medium text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="w-3 h-3 text-[var(--status-ok)]" />
+                            <span>Copiado</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3 text-[var(--nd-accent)]" />
+                            <span>Contexto</span>
+                          </>
+                        )}
+                      </button>
+
+                      {project.dirtyFiles > 0 && (
+                        <button
+                          type="button"
+                          disabled={isCheckpointing}
+                          onClick={() => void handleCheckpointClick(project.id)}
+                          title="Crear checkpoint Git (stash push + apply)"
+                          aria-label={`Crear checkpoint Git en ${project.name}`}
+                          className="h-6 px-2 rounded-full border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] hover:brightness-110 disabled:opacity-50 text-[10.5px] font-medium text-[var(--status-warn)] flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                        >
+                          <BookmarkCheck className="w-3 h-3" />
+                          <span>{isCheckpointing ? '...' : 'Checkpoint'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {project.activePort !== null && (
-                    <span className="font-mono text-[11px] font-semibold tabular-nums text-[var(--nd-ok)] shrink-0">
-                      :{project.activePort}
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--nd-fg-muted)] pt-1.5 border-t border-[var(--nd-border)]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GitBranch className="w-3 h-3 shrink-0 text-[var(--nd-fg-subtle)]" />
+                      <span className="truncate">{project.gitBranch}</span>
+                      {project.dirtyFiles > 0 ? (
+                        <span className="text-[var(--status-warn)] shrink-0 tabular-nums">
+                          · {project.dirtyFiles} mod
+                        </span>
+                      ) : (
+                        <span className="text-[var(--nd-fg-subtle)] shrink-0">
+                          · limpio
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[var(--nd-fg-subtle)] shrink-0 whitespace-nowrap">
+                      {project.lastModifiedLabel}
                     </span>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--nd-fg-muted)] pt-1.5 border-t border-[var(--nd-border)]">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <GitBranch className="w-3 h-3 shrink-0 text-[var(--nd-fg-subtle)]" />
-                    <span className="truncate">{project.gitBranch}</span>
-                    {project.dirtyFiles > 0 ? (
-                      <span className="text-[var(--nd-warn)] shrink-0 tabular-nums">
-                        · {project.dirtyFiles} mod
-                      </span>
-                    ) : (
-                      <span className="text-[var(--nd-fg-subtle)] shrink-0">
-                        · limpio
-                      </span>
-                    )}
                   </div>
-                  <span className="text-[var(--nd-fg-subtle)] shrink-0 whitespace-nowrap">
-                    {project.lastModifiedLabel}
-                  </span>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-1.5 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => onProjectAction(project.id, 'open-folder')}
-                  aria-label={`Abrir carpeta de ${project.name}`}
-                  className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <FolderOpen className="w-3 h-3 text-[var(--nd-fg-muted)]" />
-                  <span>Carpeta</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onProjectAction(project.id, 'terminal')}
-                  aria-label={`Abrir terminal en ${project.name}`}
-                  className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Terminal className="w-3 h-3 text-[var(--nd-fg-muted)]" />
-                  <span>Terminal</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onProjectAction(project.id, 'ide')}
-                  aria-label={`Abrir IDE para ${project.name}`}
-                  className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Code2 className="w-3 h-3 text-[var(--nd-fg-muted)]" />
-                  <span>IDE</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onProjectAction(project.id, 'run-dev')}
-                  aria-label={`Ejecutar ${project.name}`}
-                  className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-accent-border)] bg-[var(--nd-accent-soft)] hover:bg-[var(--nd-accent)] text-[var(--nd-accent)] hover:text-white text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Play className="w-3 h-3" />
-                  <span>Run</span>
-                </button>
-              </div>
-            </article>
-          ))}
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onProjectAction(project.id, 'open-folder')}
+                    aria-label={`Abrir carpeta de ${project.name}`}
+                    className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3 h-3 text-[var(--nd-fg-muted)]" />
+                    <span>Carpeta</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onProjectAction(project.id, 'terminal')}
+                    aria-label={`Abrir terminal en ${project.name}`}
+                    className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Terminal className="w-3 h-3 text-[var(--nd-fg-muted)]" />
+                    <span>Terminal</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onProjectAction(project.id, 'ide')}
+                    aria-label={`Abrir IDE para ${project.name}`}
+                    className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-border)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Code2 className="w-3 h-3 text-[var(--nd-fg-muted)]" />
+                    <span>IDE</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onProjectAction(project.id, 'run-dev')}
+                    aria-label={`Ejecutar ${project.name}`}
+                    className="flex-1 h-7 px-2 rounded-full border border-[var(--nd-accent-border)] bg-[var(--nd-accent-soft)] hover:bg-[var(--nd-accent)] text-[var(--nd-accent)] hover:text-[var(--nd-cta-fg)] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Run</span>
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
       </section>
     );
@@ -227,20 +299,33 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
                     key={opt.id}
                     type="button"
                     onClick={() => setEnvFilter(opt.id)}
-                    className={`h-7 px-3 rounded-full text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`relative h-7 px-3 rounded-full text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       active
-                        ? 'nd-cta-gradient font-semibold'
+                        ? 'text-[var(--nd-cta-fg)] font-semibold'
                         : 'text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
                     }`}
                   >
-                    {opt.label}
+                    {active && (
+                      <motion.span
+                        layoutId="nodedeck-proj-env-active"
+                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                        className="absolute inset-0 rounded-full nd-cta-gradient"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
                   </button>
                 );
               })}
             </div>
           )}
 
-          <div className={isCompactMode ? 'flex-1 min-w-[170px] max-w-xs' : 'flex-1 max-w-md'}>
+          <div
+            className={
+              isCompactMode
+                ? 'flex-1 min-w-[170px] max-w-xs'
+                : 'flex-1 max-w-md'
+            }
+          >
             <label htmlFor="project-search-input" className="sr-only">
               Buscar proyecto
             </label>
@@ -263,13 +348,20 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
             <button
               type="button"
               onClick={() => setStackFilter('all')}
-              className={`h-7 px-3 rounded-full border text-xs transition-colors cursor-pointer whitespace-nowrap ${
+              className={`relative h-7 px-3 rounded-full border text-xs transition-colors cursor-pointer whitespace-nowrap ${
                 stackFilter === 'all'
-                  ? 'border-[var(--nd-accent)] bg-[var(--nd-accent-soft)] text-[var(--nd-fg)] font-semibold'
+                  ? 'border-[var(--nd-accent)] text-[var(--nd-fg)] font-semibold'
                   : 'border-[var(--nd-border)] bg-[var(--nd-bg)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
               }`}
             >
-              Stack
+              {stackFilter === 'all' && (
+                <motion.span
+                  layoutId="nodedeck-proj-stack-active"
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  className="absolute inset-0 rounded-full bg-[var(--nd-accent-soft)]"
+                />
+              )}
+              <span className="relative z-10">Stack</span>
             </button>
             {availableStacks.map((tech) => {
               const active = stackFilter === tech;
@@ -278,13 +370,20 @@ export function ProjectsTab({ projects, onProjectAction }: ProjectsTabProps) {
                   key={tech}
                   type="button"
                   onClick={() => setStackFilter(active ? 'all' : tech)}
-                  className={`h-7 px-3 rounded-full border text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`relative h-7 px-3 rounded-full border text-xs transition-colors cursor-pointer whitespace-nowrap ${
                     active
-                      ? 'border-[var(--nd-accent)] bg-[var(--nd-accent-soft)] text-[var(--nd-fg)] font-semibold'
+                      ? 'border-[var(--nd-accent)] text-[var(--nd-fg)] font-semibold'
                       : 'border-[var(--nd-border)] bg-[var(--nd-bg)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
                   }`}
                 >
-                  {tech}
+                  {active && (
+                    <motion.span
+                      layoutId="nodedeck-proj-stack-active"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute inset-0 rounded-full bg-[var(--nd-accent-soft)]"
+                    />
+                  )}
+                  <span className="relative z-10">{tech}</span>
                 </button>
               );
             })}

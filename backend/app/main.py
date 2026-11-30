@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Any, Callable, Optional
 
 import uvicorn
@@ -30,6 +33,7 @@ from app.modules.scanner import ProjectScanner
 from app.modules.services import ServiceManager
 from app.modules.settings import RuntimeSettingsManager
 from app.modules.shutdown_guard import ShutdownGuard
+from app.modules.storage_guard import StorageGuardModule
 from app.modules.telemetry import TelemetryTracker
 
 logger = logging.getLogger("nodedeck.main")
@@ -82,6 +86,12 @@ class NodeDeckRuntime:
             settings=settings,
             db=self.db,
             event_bus=self.event_bus,
+        )
+        self.storage_guard = StorageGuardModule(
+            settings=settings,
+            db=self.db,
+            event_bus=self.event_bus,
+            runtime_settings_provider=self.runtime_settings.get_settings,
         )
 
         self._poll_task: Optional[asyncio.Task[None]] = None
@@ -169,7 +179,10 @@ class NodeDeckRuntime:
                 module_id="services",
                 on_startup=self.services.initialize,
                 on_shutdown=self.services.shutdown,
-                snapshot_fn=lambda: {"services": self.services.list_services()},
+                snapshot_fn=lambda: {
+                    "services": self.services.list_services(),
+                    "detectedServices": self.services.discover_live_services(),
+                },
             )
         )
         self.registry.register(
@@ -179,6 +192,8 @@ class NodeDeckRuntime:
                 snapshot_fn=lambda: {"projects": self.scanner.list_projects()},
             )
         )
+        # Pluggable BaseModule implementation registered directly in ModuleRegistry
+        self.registry.register(self.storage_guard)
 
     def set_window_focus_callback(
         self, callback: Optional[Callable[[], bool]]
@@ -212,6 +227,10 @@ class NodeDeckRuntime:
             self._async_wrap(lambda _: self.services.list_services()),
         )
         self.command_bus.register(
+            "list_detected_services",
+            self._async_wrap(lambda _: self.services.discover_live_services()),
+        )
+        self.command_bus.register(
             "get_service_logs",
             self._async_wrap(
                 lambda p: self.services.get_service_logs(
@@ -228,6 +247,12 @@ class NodeDeckRuntime:
             ),
         )
         self.command_bus.register("rescan_projects", lambda _: self.scanner.scan())
+        self.command_bus.register(
+            "get_project_context",
+            self._async_wrap(
+                lambda p: self.scanner.export_project_context(str(p["project_id"]))
+            ),
+        )
         self.command_bus.register(
             "get_ideas",
             lambda p: self.ideas.get_ideas(
@@ -246,6 +271,10 @@ class NodeDeckRuntime:
             self._async_wrap(lambda _: self.telemetry.poll()),
         )
         self.command_bus.register("get_career_status", self._get_career_status)
+        self.command_bus.register(
+            "scan_storage",
+            lambda p: self.storage_guard.scan(publish=bool(p.get("publish", False))),
+        )
 
         # ---- Level 1: Autonomous Reversible ----
         self.command_bus.register(
@@ -361,6 +390,44 @@ class NodeDeckRuntime:
                 )
             ),
         )
+        self.command_bus.register(
+            "create_git_checkpoint",
+            self._async_wrap(
+                lambda p: self.scanner.create_git_checkpoint(str(p["project_id"]))
+            ),
+        )
+        self.command_bus.register(
+            "set_agents_lock_override",
+            self._handle_set_agents_lock_override,
+        )
+        self.command_bus.register(
+            "clean_storage",
+            lambda p: self.storage_guard.clean(
+                categories=p.get("categories"),
+                target_ids=p.get("target_ids"),
+                confirm_dev_artifacts=bool(p.get("confirm_dev_artifacts", False)),
+                include_jellyfin=bool(p.get("include_jellyfin", True)),
+            ),
+        )
+        self.command_bus.register(
+            "add_storage_target",
+            lambda p: self.storage_guard.add_custom_target(
+                label=str(p["label"]),
+                path=str(p["path"]),
+                tier=p.get("tier", "safe_temps"),
+            ),
+        )
+        self.command_bus.register(
+            "toggle_storage_target",
+            lambda p: self.storage_guard.toggle_target(
+                str(p["target_id"]),
+                enabled=p.get("enabled"),
+            ),
+        )
+        self.command_bus.register(
+            "delete_storage_target",
+            lambda p: self.storage_guard.delete_custom_target(str(p["target_id"])),
+        )
 
         # ---- Level 2: Explicit Approval when actor == "agent" ----
         self.command_bus.register(
@@ -378,6 +445,14 @@ class NodeDeckRuntime:
         self.command_bus.register(
             "delete_service",
             lambda p: self.services.delete_service(str(p["service_id"])),
+        )
+        self.command_bus.register(
+            "stop_detected_service",
+            lambda p: self.services.stop_detected_process(int(p["pid"])),
+        )
+        self.command_bus.register(
+            "trigger_self_update",
+            self._handle_trigger_self_update,
         )
         self.command_bus.register(
             "arm_shutdown_guard",
@@ -424,11 +499,80 @@ class NodeDeckRuntime:
         if "scanRoots" in params:
             await self.scanner.scan()
             self.agents_watcher.start_file_watcher()
+        if "scriptsDir" in params:
+            await self.services.auto_discover_external_services()
         if "transcriptPath" in params:
             await self.event_bus.publish(
                 "telemetry_updated", {"telemetry": self.telemetry.poll()}
             )
+        if any(
+            k in params
+            for k in (
+                "jellyfinUrl",
+                "jellyfinApiKey",
+                "jellyfinEnabled",
+                "lowDiskThresholdGb",
+                "devInactiveDays",
+                "scanRoots",
+            )
+        ):
+            self.storage_guard.sync_from_runtime_settings(updated)
+            await self.storage_guard.scan(publish=True)
         return updated
+
+    async def _handle_set_agents_lock_override(
+        self, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        raw = params.get("override_count")
+        override_val = None if raw is None else int(raw)
+        self.agents_watcher.set_override_count(override_val)
+        agents_state = self.agents_watcher.get_state()
+        await self.event_bus.publish("agent_tick", {"agents": agents_state})
+        return agents_state
+
+    async def _handle_trigger_self_update(
+        self, _: dict[str, Any]
+    ) -> dict[str, Any]:
+        repo_root = Path(__file__).resolve().parents[2]
+        update_script = repo_root / "update.ps1"
+        if not update_script.is_file():
+            return {
+                "ok": False,
+                "message": "No se encontró update.ps1 en la raíz del repositorio.",
+            }
+
+        if os.name != "nt":
+            return {
+                "ok": False,
+                "message": "Actualización automática disponible solo en Windows.",
+            }
+
+        pwsh = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+        detached_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+        try:
+            subprocess.Popen(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(update_script),
+                ],
+                cwd=str(repo_root),
+                creationflags=detached_flags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            return {"ok": False, "message": f"No se pudo lanzar update.ps1: {exc}"}
+
+        return {
+            "ok": True,
+            "message": "Actualizando NodeDeck en segundo plano...",
+        }
 
     async def _handle_update_mcp_config(
         self, params: dict[str, Any]
@@ -453,20 +597,36 @@ class NodeDeckRuntime:
         return snapshot
 
     async def _background_poll_loop(self) -> None:
-        last_agents_signature: Optional[tuple[int, int]] = None
+        last_agents_signature: Optional[tuple[int, int, int]] = None
         last_today_tokens: Optional[int] = None
+        last_detected_signature: Optional[tuple[tuple[str, int], ...]] = None
+        storage_tick_counter = 0
         try:
             while True:
                 await asyncio.sleep(5.0)
+                storage_tick_counter += 1
                 agents_state = self.agents_watcher.get_state()
                 sig = (
                     int(agents_state.get("activeAgentsCount", 0)),
+                    len(agents_state.get("subAgents", [])),
                     len(agents_state.get("recentFiles", [])),
                 )
                 if last_agents_signature is None or sig != last_agents_signature:
                     last_agents_signature = sig
                     await self.event_bus.publish(
                         "agent_tick", {"agents": agents_state}
+                    )
+
+                detected = self.services.discover_live_services()
+                detected_sig = tuple((str(d["id"]), int(d["port"])) for d in detected)
+                if last_detected_signature is None or detected_sig != last_detected_signature:
+                    last_detected_signature = detected_sig
+                    await self.event_bus.publish(
+                        "service_updated",
+                        {
+                            "services": self.services.list_services(),
+                            "detectedServices": detected,
+                        },
                     )
 
                 telemetry_state = self.telemetry.poll()
@@ -476,6 +636,13 @@ class NodeDeckRuntime:
                     await self.event_bus.publish(
                         "telemetry_updated", {"telemetry": telemetry_state}
                     )
+
+                # Refresh disk space + Jellyfin status every ~60s (12 * 5s)
+                if storage_tick_counter % 12 == 0:
+                    try:
+                        await self.storage_guard.scan(publish=True)
+                    except Exception:
+                        logger.debug("Periodic storage scan skipped.", exc_info=True)
         except asyncio.CancelledError:
             return
 

@@ -53,10 +53,38 @@ class UpdateSettingsBody(BaseModel):
     mcpDirectory: Optional[str] = None
     mcpSwitchScript: Optional[str] = None
     mcpClientConfigPath: Optional[str] = None
+    scriptsDir: Optional[str] = None
     transcriptPath: Optional[str] = None
     scanRoots: Optional[list[str]] = None
     obsidianDailyDir: Optional[str] = None
     hideCareerBar: Optional[bool] = None
+    theme: Optional[str] = None
+    jellyfinUrl: Optional[str] = None
+    jellyfinApiKey: Optional[str] = None
+    jellyfinEnabled: Optional[bool] = None
+    lowDiskThresholdGb: Optional[int] = Field(default=None, ge=1, le=500)
+    devInactiveDays: Optional[int] = Field(default=None, ge=1, le=365)
+
+
+class StorageCleanBody(BaseModel):
+    categories: Optional[list[Literal["media_caches", "safe_temps", "dev_artifacts"]]] = None
+    targetIds: Optional[list[str]] = None
+    confirmDevArtifacts: bool = False
+    includeJellyfin: bool = True
+
+
+class AddStorageTargetBody(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    path: str = Field(min_length=2, max_length=500)
+    tier: Literal["media_caches", "safe_temps", "dev_artifacts"] = "safe_temps"
+
+
+class ToggleStorageTargetBody(BaseModel):
+    enabled: Optional[bool] = None
+
+
+class LockOverrideBody(BaseModel):
+    overrideCount: Optional[int] = Field(default=None, ge=0, le=99)
 
 
 class ResolveApprovalBody(BaseModel):
@@ -102,7 +130,10 @@ def build_api_router() -> APIRouter:
     ) -> dict[str, Any]:
         rt = _runtime(request)
         patch = body.model_dump(exclude_none=True)
-        return await rt.command_bus.execute("update_settings", patch, actor="ui")
+        try:
+            return await rt.command_bus.execute("update_settings", patch, actor="ui")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/settings/validate")
     async def validate_settings_paths(
@@ -124,17 +155,54 @@ def build_api_router() -> APIRouter:
         focused = rt.focus_window()
         return {"ok": True, "focused": focused}
 
-    # ---- System / Shutdown Guard ----
+    # ---- System / Shutdown Guard & Self-Update ----
     @router.post("/system/idle-guard/toggle")
     async def toggle_idle_guard(request: Request) -> dict[str, Any]:
         rt = _runtime(request)
         return await rt.command_bus.execute("arm_shutdown_guard", {"toggle": True}, actor="ui")
+
+    @router.post("/system/update")
+    async def trigger_self_update(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("trigger_self_update", {}, actor="ui")
+
+    # ---- Agents Lock Override ----
+    @router.post("/agents/lock-override")
+    async def set_agents_lock_override(
+        request: Request,
+        body: LockOverrideBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "set_agents_lock_override",
+            {"override_count": body.overrideCount},
+            actor="ui",
+        )
 
     # ---- Services ----
     @router.get("/services")
     async def list_services(request: Request) -> list[dict[str, Any]]:
         rt = _runtime(request)
         return await rt.command_bus.execute("list_services", {}, actor="ui")
+
+    @router.get("/services/detected")
+    async def list_detected_services(request: Request) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("list_detected_services", {}, actor="ui")
+
+    @router.post("/services/detected/{pid}/stop")
+    async def stop_detected_service(request: Request, pid: int) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "stop_detected_service",
+                {"pid": pid},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/services/{service_id}/logs")
     async def get_service_logs(
@@ -347,6 +415,44 @@ def build_api_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/projects/{project_id}/context")
+    async def get_project_context(
+        request: Request,
+        project_id: str,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "get_project_context",
+                {"project_id": project_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.post("/projects/{project_id}/checkpoint")
+    async def create_project_checkpoint(
+        request: Request,
+        project_id: str,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "create_git_checkpoint",
+                {"project_id": project_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     # ---- Ideas Engine ----
     @router.get("/ideas")
     async def list_ideas(
@@ -500,6 +606,83 @@ def build_api_router() -> APIRouter:
                 detail=f"Aprobación pendiente no encontrada o expirada: {approval_id}",
             )
         return resolved
+
+    # ---- Storage & Media Guard ----
+    @router.get("/storage/scan")
+    async def scan_storage(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("scan_storage", {"publish": True}, actor="ui")
+
+    @router.post("/storage/clean")
+    async def clean_storage(
+        request: Request,
+        body: StorageCleanBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "clean_storage",
+                {
+                    "categories": body.categories,
+                    "target_ids": body.targetIds,
+                    "confirm_dev_artifacts": body.confirmDevArtifacts,
+                    "include_jellyfin": body.includeJellyfin,
+                },
+                actor="ui",
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/storage/targets")
+    async def add_storage_target(
+        request: Request,
+        body: AddStorageTargetBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "add_storage_target",
+                {
+                    "label": body.label,
+                    "path": body.path,
+                    "tier": body.tier,
+                },
+                actor="ui",
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/storage/targets/{target_id}")
+    async def toggle_storage_target(
+        request: Request,
+        target_id: str,
+        body: ToggleStorageTargetBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "toggle_storage_target",
+            {"target_id": target_id, "enabled": body.enabled},
+            actor="ui",
+        )
+
+    @router.delete("/storage/targets/{target_id}")
+    async def delete_storage_target(
+        request: Request,
+        target_id: str,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "delete_storage_target",
+                {"target_id": target_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ---- Level 1 Undo Execution ----
     @router.post("/actions/undo")

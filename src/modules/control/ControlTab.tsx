@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type {
   ConnectionMode,
+  DetectedServiceItem,
   LocalTelemetry,
   McpProfile,
   McpProfileId,
@@ -8,23 +9,30 @@ import type {
   RegisterScriptPayload,
   ServiceItem,
   ServiceLogsResponse,
+  StorageScanState,
 } from '../../types/nodedeck';
 import { TelemetryRow } from './TelemetryRow';
 import { ServiceDeckSection } from './ServiceDeckSection';
 import { McpSwitcherSection } from './McpSwitcherSection';
 import { RegisterScriptModal } from './RegisterScriptModal';
+import { StorageGuardCard } from '../storage/StorageGuardCard';
 
 interface ControlTabProps {
   telemetry: LocalTelemetry;
   services: ServiceItem[];
+  detectedServices: DetectedServiceItem[];
   mcpServers: McpServer[];
   mcpProfiles: McpProfile[];
+  storage?: StorageScanState;
+  storageCleaning: boolean;
+  storageScanning: boolean;
   activeAgentsCount: number;
   connectionMode: ConnectionMode;
   onControlService: (
     serviceId: string,
     action: 'start' | 'stop' | 'restart'
   ) => void;
+  onStopDetectedService: (pid: number) => void;
   onFetchServiceLogs: (
     serviceId: string,
     lines?: number
@@ -36,18 +44,26 @@ interface ControlTabProps {
   onCreateMcpProfile: (label: string, serverIds: string[]) => void;
   onDeleteMcpProfile: (profileId: string) => void;
   onSafeRestartClient: () => void;
-  onToggleSimulatedLock: () => void;
+  onToggleLockOverride: () => void;
   onOpenSettings: () => void;
+  onScanStorage: () => void;
+  onQuickCleanStorage: () => void;
+  onOpenStorageDrawer: () => void;
 }
 
 export function ControlTab({
   telemetry,
   services,
+  detectedServices,
   mcpServers,
   mcpProfiles,
+  storage,
+  storageCleaning,
+  storageScanning,
   activeAgentsCount,
   connectionMode,
   onControlService,
+  onStopDetectedService,
   onFetchServiceLogs,
   onRegisterScript,
   onToggleMcpServer,
@@ -56,8 +72,11 @@ export function ControlTab({
   onCreateMcpProfile,
   onDeleteMcpProfile,
   onSafeRestartClient,
-  onToggleSimulatedLock,
+  onToggleLockOverride,
   onOpenSettings,
+  onScanStorage,
+  onQuickCleanStorage,
+  onOpenStorageDrawer,
 }: ControlTabProps) {
   const [modalOpen, setModalOpen] = useState(false);
 
@@ -69,13 +88,15 @@ export function ControlTab({
         <div className="lg:col-span-7">
           <ServiceDeckSection
             services={services}
+            detectedServices={detectedServices}
             onControlService={onControlService}
+            onStopDetectedService={onStopDetectedService}
             onFetchServiceLogs={onFetchServiceLogs}
             onOpenRegisterModal={() => setModalOpen(true)}
           />
         </div>
 
-        <div className="lg:col-span-5">
+        <div className="lg:col-span-5 space-y-4">
           <McpSwitcherSection
             servers={mcpServers}
             profiles={mcpProfiles}
@@ -87,9 +108,20 @@ export function ControlTab({
             onCreateProfile={onCreateMcpProfile}
             onDeleteProfile={onDeleteMcpProfile}
             onSafeRestartClient={onSafeRestartClient}
-            onToggleSimulatedLock={onToggleSimulatedLock}
+            onToggleLockOverride={onToggleLockOverride}
             onOpenSettings={onOpenSettings}
           />
+
+          {storage && (
+            <StorageGuardCard
+              storage={storage}
+              cleaning={storageCleaning}
+              scanning={storageScanning}
+              onScan={onScanStorage}
+              onQuickCleanSafe={onQuickCleanStorage}
+              onOpenDrawer={onOpenStorageDrawer}
+            />
+          )}
         </div>
       </div>
 

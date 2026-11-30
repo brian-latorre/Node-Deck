@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.config import Settings
@@ -11,6 +10,9 @@ from app.core.database import Database
 from app.core.event_bus import EventBus
 
 HASHTAG_RE = re.compile(r"(?:^|\s)#([a-zA-Z0-9][a-zA-Z0-9_-]{0,39})(?=\s|$|[.,;:!?])")
+
+# Reserved internal/UI terms that must NEVER be synthesized as auto-tags
+FORBIDDEN_INTERNAL_TAGS = {"lote", "batch", "triage", "clasificar"}
 
 TAG_TO_FILE_MAP: dict[str, str] = {
     "mc": "minecraft.md",
@@ -34,42 +36,55 @@ def classify_idea_zero_token(
     raw_text: str,
     discovered_project_slugs: dict[str, str],
 ) -> tuple[str, list[str], str, str]:
-    """Deterministic multi-tag classifier using explicit #tags and dynamic project slugs."""
+    """
+    Strict deterministic zero-token tagger:
+    - Applies ONLY explicit #tags written by the user OR exact whole-word (\\b) case-insensitive
+      matches against discovered project names/aliases (len >= 3).
+    - NEVER synthesizes `#lote` or unrelated fallback tags like `#web`.
+    - Keeps unmatched ideas cleanly in `inbox`.
+    """
     trimmed = raw_text.strip()
     extracted = [match.group(1).lower() for match in HASHTAG_RE.finditer(trimmed)]
 
     tags: list[str] = []
     for tag in extracted:
+        if tag in FORBIDDEN_INTERNAL_TAGS:
+            continue
         if tag not in tags:
             tags.append(tag)
 
     matched_rules: list[str] = []
     if tags:
-        matched_rules.append("Prefijo " + " ".join(f"#{t}" for t in tags))
+        matched_rules.append("Etiqueta " + " ".join(f"#{t}" for t in tags))
 
     # Strip explicit #tags from display cleanText while preserving readable sentence.
     clean_text = HASHTAG_RE.sub(" ", trimmed)
     clean_text = re.sub(r"\s+", " ", clean_text).strip() or trimmed
 
-    # Dynamically match against folder slugs discovered by ProjectScanner.
-    lower_text = trimmed.lower()
+    # Exact whole-word (\b) match against configured/discovered project names or slugs only.
     for slug, folder_name in discovered_project_slugs.items():
-        if len(slug) < 3:
+        clean_slug = slug.strip().lower()
+        if len(clean_slug) < 3 or clean_slug in FORBIDDEN_INTERNAL_TAGS:
             continue
-        pattern = re.compile(
-            rf"(^|[^a-z0-9áéíóúñ]){re.escape(slug)}($|[^a-z0-9áéíóúñ])",
-            re.IGNORECASE,
-        )
-        if pattern.search(lower_text):
-            if slug not in tags:
-                tags.append(slug)
-                matched_rules.append(f'Proyecto "{folder_name}"')
+
+        candidates = {clean_slug}
+        clean_folder = folder_name.strip().lower()
+        if len(clean_folder) >= 3:
+            candidates.add(clean_folder)
+
+        matched_project = False
+        for term in candidates:
+            pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+            if pattern.search(trimmed):
+                matched_project = True
+                break
+
+        if matched_project and clean_slug not in tags:
+            tags.append(clean_slug)
+            matched_rules.append(f'Proyecto "{folder_name}"')
 
     if not tags:
-        tags = ["inbox"]
-        matched_rule = "Sin coincidencia (inbox)"
-        target_file = "inbox.md"
-        return clean_text, tags, target_file, matched_rule
+        return clean_text, ["inbox"], "inbox.md", "Sin coincidencia (inbox)"
 
     target_file = "inbox.md"
     for tag in tags:
@@ -77,7 +92,6 @@ def classify_idea_zero_token(
             target_file = TAG_TO_FILE_MAP[tag]
             break
     if target_file == "inbox.md" and tags != ["inbox"]:
-        # Non-inbox dynamic tag (e.g., #node-red or discovered project slug)
         target_file = f"{tags[0]}.md"
 
     matched_rule = " · ".join(matched_rules) if matched_rules else "Etiqueta local"
@@ -85,7 +99,7 @@ def classify_idea_zero_token(
 
 
 class IdeasEngine:
-    """SQLite multi-tag ideas store with zero-token router and append-only Obsidian mirror."""
+    """SQLite multi-tag ideas store with strict zero-token router and append-only Obsidian mirror."""
 
     def __init__(
         self,
@@ -182,7 +196,6 @@ class IdeasEngine:
                 handle.write(line)
             return True
         except OSError:
-            # Append-only mirror must never break primary SQLite capture.
             return False
 
     async def get_ideas(
@@ -260,6 +273,10 @@ class IdeasEngine:
         return remaining
 
     async def batch_triage_inbox(self) -> dict[str, Any]:
+        """
+        Re-evaluates inbox ideas strictly against explicit #tags and discovered project names.
+        NEVER invents `#lote` or unrelated `#web` fallback tags — unmatched notes remain cleanly in inbox.
+        """
         inbox_rows = await self.db.fetchall(
             "SELECT * FROM ideas WHERE status = 'inbox' OR target_file = 'inbox.md'"
         )
@@ -271,24 +288,9 @@ class IdeasEngine:
             raw = str(row["raw_text"])
             _, tags, target_file, rule = classify_idea_zero_token(raw, slugs)
 
-            if target_file == "inbox.md":
-                lower = raw.lower()
-                if any(k in lower for k in ("mundo", "servidor", "mod", "chunk", "respaldo")):
-                    target_file = "minecraft.md"
-                    tags = ["minecraft", "lote"]
-                    rule = "Lote local (contexto juego)"
-                elif any(k in lower for k in ("entrevista", "portafolio", "curso", "postular")):
-                    target_file = "career.md"
-                    tags = ["career", "lote"]
-                    rule = "Lote local (estudio)"
-                elif any(k in lower for k in ("ventana", "bandeja", "mcp", "guardia")):
-                    target_file = "nodedeck.md"
-                    tags = ["nodedeck", "lote"]
-                    rule = "Lote local (escritorio)"
-                else:
-                    target_file = "web.md"
-                    tags = ["web", "lote"]
-                    rule = "Lote local (desarrollo)"
+            # Only reclassify when a genuine explicit #tag or whole-word project match exists
+            if tags == ["inbox"] or target_file == "inbox.md":
+                continue
 
             await self.db.execute(
                 """

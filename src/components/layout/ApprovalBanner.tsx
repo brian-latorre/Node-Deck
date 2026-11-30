@@ -100,7 +100,7 @@ export function ApprovalBanner({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -8, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-            className="pointer-events-auto rounded-2xl border border-amber-500/45 bg-[var(--nd-surface)] shadow-xl p-3.5 space-y-2.5"
+            className="pointer-events-auto rounded-2xl border border-[var(--status-warn-border)] bg-[var(--nd-surface)] shadow-xl p-3.5 space-y-2.5"
           >
             <div className="flex items-start justify-between gap-2.5">
               <div className="flex items-start gap-2 min-w-0">
@@ -145,7 +145,7 @@ export function ApprovalBanner({
                 type="button"
                 disabled={resolvingId === current.id || isExpired}
                 onClick={() => void handleDecision(false)}
-                className="h-7 px-3 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs font-medium text-[var(--nd-fg)] hover:text-[var(--nd-err)] hover:border-rose-500/40 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
+                className="h-7 px-3 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-xs font-medium text-[var(--nd-fg)] hover:text-[var(--status-danger)] hover:border-[var(--status-danger-border)] disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
               >
                 <X className="w-3.5 h-3.5" />
                 <span>Rechazar</span>

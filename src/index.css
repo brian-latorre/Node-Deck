@@ -1,50 +1,191 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-:root {
-  --nd-bg: #f8f6fa;
-  --nd-surface: #ffffff;
-  --nd-surface-muted: #f2eef6;
-  --nd-surface-hover: #ebe5f2;
-  --nd-border: #e6e0ec;
-  --nd-border-strong: #d4cadf;
-  --nd-fg: #181320;
-  --nd-fg-muted: #5c536b;
-  --nd-fg-subtle: #837994;
-  --nd-accent: #7e22ce;
-  --nd-accent-rose: #be185d;
-  --nd-accent-soft: rgba(126, 34, 206, 0.1);
-  --nd-rose-soft: rgba(190, 24, 93, 0.1);
-  --nd-cta-gradient: linear-gradient(135deg, #7e22ce 0%, #be185d 100%);
-  --nd-dot-off: #e7e1ee;
-  --nd-dot-mid: #c084fc;
-  --nd-dot-on: #9333ea;
-  --nd-ok: #15803d;
-  --nd-warn: #b45309;
-  --nd-err: #be123c;
-}
+/* ============================================================================
+   NodeDeck Phase 5 Multi-Theme Semantic System
+   5 Themes: plum-rose, obsidian-graphite, midnight-indigo, alabaster-plum, paper-minimal
+   Zero hardcoded Tailwind status colors in components — use --status-* & --nd-* vars.
+   ============================================================================ */
 
-.dark {
+:root,
+[data-theme="plum-rose"] {
   --nd-bg: #09080c;
   --nd-surface: #121017;
   --nd-surface-muted: #1a1622;
-  --nd-surface-hover: #221d2d;
-  --nd-border: rgba(255, 255, 255, 0.07);
-  --nd-border-strong: rgba(255, 255, 255, 0.13);
+  --nd-surface-hover: #231e2f;
+  --nd-border: rgba(255, 255, 255, 0.075);
+  --nd-border-strong: rgba(255, 255, 255, 0.14);
   --nd-fg: #f5f3f7;
-  --nd-fg-muted: #9b94a8;
-  --nd-fg-subtle: #686175;
+  --nd-fg-muted: #9e96ad;
+  --nd-fg-subtle: #6b6378;
   --nd-accent: #a855f7;
   --nd-accent-rose: #e879a9;
   --nd-accent-soft: rgba(168, 85, 247, 0.14);
+  --nd-accent-border: rgba(168, 85, 247, 0.34);
   --nd-rose-soft: rgba(232, 121, 169, 0.14);
   --nd-cta-gradient: linear-gradient(135deg, #9333ea 0%, #db2777 100%);
+  --nd-cta-fg: #ffffff;
   --nd-dot-off: #211c2b;
   --nd-dot-mid: #7e22ce;
   --nd-dot-on: #e879a9;
-  --nd-ok: #34d399;
-  --nd-warn: #fbbf24;
-  --nd-err: #fb7185;
+
+  --status-ok: #5eead4;
+  --status-ok-bg: rgba(94, 234, 212, 0.11);
+  --status-ok-border: rgba(94, 234, 212, 0.28);
+  --status-warn: #f5c06b;
+  --status-warn-bg: rgba(245, 192, 107, 0.12);
+  --status-warn-border: rgba(245, 192, 107, 0.3);
+  --status-danger: #f27c9c;
+  --status-danger-bg: rgba(242, 124, 156, 0.12);
+  --status-danger-border: rgba(242, 124, 156, 0.32);
+
+  --nd-ok: var(--status-ok);
+  --nd-warn: var(--status-warn);
+  --nd-err: var(--status-danger);
+}
+
+[data-theme="obsidian-graphite"] {
+  --nd-bg: #0a0a0c;
+  --nd-surface: #141418;
+  --nd-surface-muted: #1c1c22;
+  --nd-surface-hover: #25252d;
+  --nd-border: rgba(255, 255, 255, 0.08);
+  --nd-border-strong: rgba(255, 255, 255, 0.16);
+  --nd-fg: #f4f4f5;
+  --nd-fg-muted: #a1a1aa;
+  --nd-fg-subtle: #71717a;
+  --nd-accent: #e4e4e7;
+  --nd-accent-rose: #a1a1aa;
+  --nd-accent-soft: rgba(228, 228, 231, 0.12);
+  --nd-accent-border: rgba(228, 228, 231, 0.28);
+  --nd-rose-soft: rgba(161, 161, 170, 0.14);
+  --nd-cta-gradient: linear-gradient(135deg, #3f3f46 0%, #27272a 100%);
+  --nd-cta-fg: #fafafa;
+  --nd-dot-off: #222228;
+  --nd-dot-mid: #71717a;
+  --nd-dot-on: #e4e4e7;
+
+  --status-ok: #7dd3a8;
+  --status-ok-bg: rgba(125, 211, 168, 0.1);
+  --status-ok-border: rgba(125, 211, 168, 0.26);
+  --status-warn: #e9c46a;
+  --status-warn-bg: rgba(233, 196, 106, 0.11);
+  --status-warn-border: rgba(233, 196, 106, 0.28);
+  --status-danger: #e57373;
+  --status-danger-bg: rgba(229, 115, 115, 0.11);
+  --status-danger-border: rgba(229, 115, 115, 0.3);
+
+  --nd-ok: var(--status-ok);
+  --nd-warn: var(--status-warn);
+  --nd-err: var(--status-danger);
+}
+
+[data-theme="midnight-indigo"] {
+  --nd-bg: #080a12;
+  --nd-surface: #101422;
+  --nd-surface-muted: #171d31;
+  --nd-surface-hover: #1f2740;
+  --nd-border: rgba(148, 163, 218, 0.11);
+  --nd-border-strong: rgba(148, 163, 218, 0.2);
+  --nd-fg: #eef2ff;
+  --nd-fg-muted: #94a3c8;
+  --nd-fg-subtle: #64749c;
+  --nd-accent: #6366f1;
+  --nd-accent-rose: #818cf8;
+  --nd-accent-soft: rgba(99, 102, 241, 0.16);
+  --nd-accent-border: rgba(129, 140, 248, 0.34);
+  --nd-rose-soft: rgba(129, 140, 248, 0.14);
+  --nd-cta-gradient: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  --nd-cta-fg: #ffffff;
+  --nd-dot-off: #1b2238;
+  --nd-dot-mid: #4f46e5;
+  --nd-dot-on: #818cf8;
+
+  --status-ok: #4fd1c5;
+  --status-ok-bg: rgba(79, 209, 197, 0.11);
+  --status-ok-border: rgba(79, 209, 197, 0.28);
+  --status-warn: #f6c467;
+  --status-warn-bg: rgba(246, 196, 103, 0.11);
+  --status-warn-border: rgba(246, 196, 103, 0.3);
+  --status-danger: #f2798f;
+  --status-danger-bg: rgba(242, 121, 143, 0.12);
+  --status-danger-border: rgba(242, 121, 143, 0.32);
+
+  --nd-ok: var(--status-ok);
+  --nd-warn: var(--status-warn);
+  --nd-err: var(--status-danger);
+}
+
+[data-theme="alabaster-plum"] {
+  --nd-bg: #f8f6fa;
+  --nd-surface: #ffffff;
+  --nd-surface-muted: #f2eef6;
+  --nd-surface-hover: #eae3f2;
+  --nd-border: #e5dfec;
+  --nd-border-strong: #d0c5dd;
+  --nd-fg: #181320;
+  --nd-fg-muted: #5a5169;
+  --nd-fg-subtle: #7c728d;
+  --nd-accent: #7e22ce;
+  --nd-accent-rose: #be185d;
+  --nd-accent-soft: rgba(126, 34, 206, 0.1);
+  --nd-accent-border: rgba(126, 34, 206, 0.28);
+  --nd-rose-soft: rgba(190, 24, 93, 0.1);
+  --nd-cta-gradient: linear-gradient(135deg, #7e22ce 0%, #be185d 100%);
+  --nd-cta-fg: #ffffff;
+  --nd-dot-off: #e7e1ee;
+  --nd-dot-mid: #c084fc;
+  --nd-dot-on: #9333ea;
+
+  --status-ok: #0f766e;
+  --status-ok-bg: rgba(15, 118, 110, 0.09);
+  --status-ok-border: rgba(15, 118, 110, 0.26);
+  --status-warn: #a16207;
+  --status-warn-bg: rgba(161, 98, 7, 0.1);
+  --status-warn-border: rgba(161, 98, 7, 0.28);
+  --status-danger: #be123c;
+  --status-danger-bg: rgba(190, 18, 60, 0.09);
+  --status-danger-border: rgba(190, 18, 60, 0.26);
+
+  --nd-ok: var(--status-ok);
+  --nd-warn: var(--status-warn);
+  --nd-err: var(--status-danger);
+}
+
+[data-theme="paper-minimal"] {
+  --nd-bg: #f6f6f7;
+  --nd-surface: #ffffff;
+  --nd-surface-muted: #ededf0;
+  --nd-surface-hover: #e4e4e8;
+  --nd-border: #e0e0e5;
+  --nd-border-strong: #c9c9d1;
+  --nd-fg: #18181b;
+  --nd-fg-muted: #52525b;
+  --nd-fg-subtle: #71717a;
+  --nd-accent: #18181b;
+  --nd-accent-rose: #52525b;
+  --nd-accent-soft: rgba(24, 24, 27, 0.08);
+  --nd-accent-border: rgba(24, 24, 27, 0.22);
+  --nd-rose-soft: rgba(82, 82, 91, 0.1);
+  --nd-cta-gradient: linear-gradient(135deg, #18181b 0%, #3f3f46 100%);
+  --nd-cta-fg: #ffffff;
+  --nd-dot-off: #e4e4e7;
+  --nd-dot-mid: #a1a1aa;
+  --nd-dot-on: #27272a;
+
+  --status-ok: #166534;
+  --status-ok-bg: rgba(22, 101, 52, 0.08);
+  --status-ok-border: rgba(22, 101, 52, 0.24);
+  --status-warn: #92400e;
+  --status-warn-bg: rgba(146, 64, 14, 0.09);
+  --status-warn-border: rgba(146, 64, 14, 0.25);
+  --status-danger: #991b1b;
+  --status-danger-bg: rgba(153, 27, 27, 0.08);
+  --status-danger-border: rgba(153, 27, 27, 0.24);
+
+  --nd-ok: var(--status-ok);
+  --nd-warn: var(--status-warn);
+  --nd-err: var(--status-danger);
 }
 
 @layer base {
@@ -60,6 +201,7 @@
     background-color: var(--nd-bg);
     color: var(--nd-fg);
     -webkit-font-smoothing: antialiased;
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   code,
@@ -73,17 +215,17 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Primary CTA & active pill gradient (matte plum -> rose) */
+/* Primary CTA & active pill gradient */
 .nd-cta-gradient {
   background-image: var(--nd-cta-gradient);
-  color: #ffffff;
+  color: var(--nd-cta-fg);
 }
 
 .nd-cta-gradient:hover {
   filter: brightness(1.07);
 }
 
-/* Restrained radial ambient glow behind active focus input & active metric focus */
+/* Restrained radial ambient glow adapting to active theme */
 .nd-focus-glow {
   position: relative;
 }
@@ -95,8 +237,8 @@
   border-radius: 9999px;
   background: radial-gradient(
     ellipse at 50% 50%,
-    rgba(168, 85, 247, 0.13) 0%,
-    rgba(232, 121, 169, 0.08) 42%,
+    color-mix(in srgb, var(--nd-accent) 13%, transparent) 0%,
+    color-mix(in srgb, var(--nd-accent-rose) 8%, transparent) 42%,
     transparent 74%
   );
   pointer-events: none;
@@ -106,8 +248,8 @@
 .nd-metric-glow {
   background-image: radial-gradient(
     120% 90% at 15% 0%,
-    rgba(168, 85, 247, 0.11) 0%,
-    rgba(232, 121, 169, 0.05) 38%,
+    color-mix(in srgb, var(--nd-accent) 11%, transparent) 0%,
+    color-mix(in srgb, var(--nd-accent-rose) 5%, transparent) 38%,
     transparent 72%
   );
 }

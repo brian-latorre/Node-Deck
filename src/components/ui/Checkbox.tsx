@@ -5,6 +5,7 @@ interface CheckboxProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
+  ariaLabel?: string;
   disabled?: boolean;
   className?: string;
 }
@@ -14,6 +15,7 @@ export function Checkbox({
   checked,
   onChange,
   label,
+  ariaLabel,
   disabled = false,
   className = '',
 }: CheckboxProps) {
@@ -29,13 +31,16 @@ export function Checkbox({
       type="button"
       role="checkbox"
       aria-checked={checked}
+      aria-label={ariaLabel || undefined}
       disabled={disabled}
       onClick={toggle}
       className={`w-full flex items-center justify-between gap-3 py-1.5 px-2.5 rounded-lg border border-[var(--nd-border)] hover:border-[var(--nd-border-strong)] bg-[var(--nd-bg)] text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:border-[var(--nd-accent)] focus-visible:ring-1 focus-visible:ring-[var(--nd-accent)] ${className}`}
     >
-      <span className="text-xs text-[var(--nd-fg)] font-medium select-none">
-        {label}
-      </span>
+      {label && (
+        <span className="text-xs text-[var(--nd-fg)] font-medium select-none">
+          {label}
+        </span>
+      )}
       <span
         aria-hidden="true"
         className={`w-4 h-4 rounded-[4px] border flex items-center justify-center shrink-0 transition-colors ${

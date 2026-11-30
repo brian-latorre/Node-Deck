@@ -340,7 +340,7 @@ export function IdeasTab({
             aria-pressed={listening}
             className={`h-8 px-3 rounded-full border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
               listening
-                ? 'border-rose-500/50 bg-rose-500/12 text-[var(--nd-err)]'
+                ? 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger)]'
                 : 'border-[var(--nd-border)] bg-[var(--nd-bg)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
             }`}
           >
@@ -384,14 +384,21 @@ export function IdeasTab({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActiveTag(tab.id)}
-                className={`h-7 px-3 rounded-full border text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                className={`relative h-7 px-3 rounded-full border text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'border-transparent nd-cta-gradient font-semibold'
+                    ? 'border-transparent text-[var(--nd-cta-fg)] font-semibold'
                     : 'border-[var(--nd-border)] bg-[var(--nd-surface)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
                 }`}
               >
-                <span>{tab.label}</span>
-                <span className="text-[10.5px] tabular-nums opacity-80">
+                {active && (
+                  <motion.span
+                    layoutId="nodedeck-ideas-tag-active"
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    className="absolute inset-0 rounded-full nd-cta-gradient"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
+                <span className="relative z-10 text-[10.5px] tabular-nums opacity-80">
                   {tab.count}
                 </span>
               </button>
@@ -458,25 +465,34 @@ export function IdeasTab({
           </div>
         ) : (
           <div className="divide-y divide-[var(--nd-border)]">
-            {filteredIdeas.map((note) => {
-              const displayTags = extractIdeaTags(note);
-              const inInbox = isInboxIdea(note);
-              const metaOpen = expandedMetaId === note.id;
+            <AnimatePresence mode="popLayout" initial={false}>
+              {filteredIdeas.map((note) => {
+                const displayTags = extractIdeaTags(note);
+                const inInbox = isInboxIdea(note);
+                const metaOpen = expandedMetaId === note.id;
 
-              return (
-                <article key={note.id} className="px-4 py-3 space-y-2">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="text-xs font-medium text-[var(--nd-fg)] leading-relaxed">
-                        {note.cleanText}
-                      </p>
+                return (
+                  <motion.article
+                    key={note.id}
+                    layout
+                    initial={{ opacity: 0, y: -4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.98 }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    className="px-4 py-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="text-xs font-medium text-[var(--nd-fg)] leading-relaxed">
+                          {note.cleanText}
+                        </p>
 
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {inInbox ? (
-                          <span className="px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-[10.5px] font-mono text-[var(--nd-warn)]">
-                            #inbox
-                          </span>
-                        ) : (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {inInbox ? (
+                            <span className="px-2 py-0.5 rounded-full border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[10.5px] font-mono text-[var(--status-warn)]">
+                              #inbox
+                            </span>
+                          ) : (
                           displayTags.map((tag) => (
                             <span
                               key={`${note.id}-${tag}`}
@@ -560,9 +576,10 @@ export function IdeasTab({
                       </motion.div>
                     )}
                   </AnimatePresence>
-                </article>
-              );
-            })}
+                  </motion.article>
+                );
+              })}
+            </AnimatePresence>
           </div>
         )}
       </section>

@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
 import unicodedata
@@ -25,6 +24,44 @@ from app.core.event_bus import EventBus
 
 CREATE_NO_WINDOW = 0x08000000
 ServicePolicy = Literal["ephemeral", "on-demand", "persistent"]
+
+# Known dev/game/media runtimes for passive live port discovery
+DEV_SERVER_PROCESS_MARKERS = (
+    "node",
+    "vite",
+    "uvicorn",
+    "python",
+    "java",
+    "javaw",
+    "docker",
+    "jellyfin",
+    "bun",
+    "deno",
+    "caddy",
+    "nginx",
+    "next",
+)
+
+IGNORED_SYSTEM_PROCESS_NAMES = {
+    "system",
+    "system idle process",
+    "svchost.exe",
+    "services.exe",
+    "lsass.exe",
+    "wininit.exe",
+    "spoolsv.exe",
+    "dashost.exe",
+    "searchhost.exe",
+}
+
+HTTP_FRIENDLY_PORTS = {
+    80, 443, 3000, 3001, 4173, 4200, 5000, 5173, 5174, 5175,
+    8000, 8080, 8081, 8096, 8888, 9000, 9090,
+}
+
+DEFAULT_LEGACY_SERVICES_JSON = Path(
+    r"C:\Dev\Desarrollo con Inteligencia Artificial\NodeDeck\config\services.json"
+)
 
 
 def slugify_service_id(name: str) -> str:
@@ -46,7 +83,6 @@ def _split_command_safely(command: str) -> list[str]:
     argv = shlex.split(command, posix=(os.name != "nt"))
     if not argv:
         raise ValueError("El comando no puede estar vacío.")
-    # On Windows, shlex(posix=False) retains surrounding double quotes on arguments.
     if os.name == "nt":
         cleaned: list[str] = []
         for token in argv:
@@ -59,6 +95,91 @@ def _split_command_safely(command: str) -> list[str]:
     if argv[0] in ("python", "python3"):
         argv[0] = sys.executable
     return argv
+
+
+def _friendly_detected_name(proc_name: str, cmdline: list[str], port: int) -> str:
+    low_cmd = " ".join(cmdline).lower()
+    low_name = proc_name.lower()
+    if "vite" in low_cmd:
+        return "Vite Dev"
+    if "uvicorn" in low_cmd:
+        return "Uvicorn API"
+    if "next" in low_cmd and ("dev" in low_cmd or "start" in low_cmd):
+        return "Next.js"
+    if "jellyfin" in low_cmd or "jellyfin" in low_name or port == 8096:
+        return "Jellyfin"
+    if "minecraft" in low_cmd or port == 25565 or ("java" in low_name and ".jar" in low_cmd):
+        return "Minecraft / Java"
+    if "docker" in low_name or "docker" in low_cmd:
+        return "Docker"
+    if "node" in low_name:
+        return "Node Server"
+    if "python" in low_name:
+        for token in cmdline[1:]:
+            if token.endswith(".py"):
+                return Path(token).stem
+        return "Python Server"
+    return Path(proc_name).stem or f"Puerto {port}"
+
+
+def _infer_http_url(proc_name: str, cmdline: list[str], port: int) -> Optional[str]:
+    if port == 25565:
+        return None
+    low_cmd = " ".join(cmdline).lower()
+    if (
+        port in HTTP_FRIENDLY_PORTS
+        or any(k in low_cmd for k in ("vite", "uvicorn", "http", "jellyfin", "next", "flask", "fastapi"))
+        or (3000 <= port <= 9999 and "java" not in proc_name.lower())
+    ):
+        scheme = "https" if port == 443 else "http"
+        return f"{scheme}://127.0.0.1:{port}"
+    return None
+
+
+def classify_listening_connection(
+    *,
+    pid: Optional[int],
+    port: int,
+    proc_name: str,
+    cmdline: list[str],
+    ram_mb: int,
+    cpu_percent: float = 0.0,
+    exclude_port: int = 8765,
+    exclude_pid: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Pure classifier deciding whether a LISTENING socket belongs to a discoverable local service."""
+    if pid is None or pid <= 4:
+        return None
+    if exclude_pid is not None and pid == exclude_pid:
+        return None
+    if port == exclude_port or port <= 0:
+        return None
+
+    low_name = proc_name.lower().strip()
+    if not low_name or low_name in IGNORED_SYSTEM_PROCESS_NAMES:
+        return None
+
+    low_cmd = " ".join(cmdline).lower()
+    if "run_desktop.py" in low_cmd or "app.main:app" in low_cmd:
+        return None
+
+    matched = any(
+        marker in low_name or marker in low_cmd for marker in DEV_SERVER_PROCESS_MARKERS
+    )
+    if not matched:
+        return None
+
+    return {
+        "id": f"live-{pid}-{port}",
+        "name": _friendly_detected_name(proc_name, cmdline, port),
+        "processName": proc_name,
+        "port": int(port),
+        "pid": int(pid),
+        "ramMb": max(0, int(ram_mb)),
+        "cpuPercent": round(float(cpu_percent), 1),
+        "url": _infer_http_url(proc_name, cmdline, port),
+        "cmdline": " ".join(cmdline)[:140] or proc_name,
+    }
 
 
 @dataclass
@@ -111,7 +232,7 @@ class _ManifestWatchHandler(FileSystemEventHandler):
 
 
 class ServiceManager:
-    """Manages local Windows/POSIX daemons, ring-buffer logs, TTLs, and manifests."""
+    """Manages local daemons, passive live port discovery, auto-imported scripts, and ring-buffer logs."""
 
     def __init__(
         self,
@@ -149,7 +270,208 @@ class ServiceManager:
             )
             self._services[record.id] = record
 
+        await self.auto_discover_external_services()
         self._ttl_task = asyncio.create_task(self._ephemeral_ttl_loop())
+
+    async def auto_discover_external_services(
+        self,
+        *,
+        scripts_dir: Optional[Path] = None,
+        legacy_json_path: Optional[Path] = None,
+    ) -> int:
+        """
+        Optionally imports scripts from C:\\Dev\\Tools\\Scripts and legacy services.json
+        as ready-to-run stopped services without overwriting user-managed entries.
+        """
+        imported = 0
+
+        # 1. Import legacy services.json if present
+        candidate_legacy = legacy_json_path or DEFAULT_LEGACY_SERVICES_JSON
+        if candidate_legacy.exists() and candidate_legacy.is_file():
+            try:
+                raw = json.loads(candidate_legacy.read_text(encoding="utf-8"))
+                entries = raw.get("services") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        name = str(entry.get("name") or "").strip()
+                        command = str(entry.get("command") or "").strip()
+                        cwd = str(entry.get("cwd") or candidate_legacy.parent).strip()
+                        if not name or not command:
+                            continue
+                        svc_id = str(entry.get("id") or f"legacy-{slugify_service_id(name)}").strip()
+                        if svc_id in self._services:
+                            continue
+                        rec = ServiceRecord(
+                            id=svc_id,
+                            name=name,
+                            command=command,
+                            cwd=cwd,
+                            auto_start=False,
+                            policy="on-demand",
+                            source="legacy-json",
+                            manifest_path=str(candidate_legacy),
+                        )
+                        rec.logs.append(f"[{_timestamp_hhmmss()}] Importado desde {candidate_legacy.name}")
+                        self._services[svc_id] = rec
+                        await self._persist_record(rec)
+                        imported += 1
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # 2. Discover runnable scripts inside configured scripts_dir (default C:\Dev\Tools\Scripts)
+        target_scripts_dir = scripts_dir or getattr(self.settings, "scripts_dir", None)
+        if target_scripts_dir is not None and target_scripts_dir.exists() and target_scripts_dir.is_dir():
+            try:
+                script_files = sorted(target_scripts_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                script_files = []
+
+            for fp in script_files:
+                if not fp.is_file():
+                    continue
+                ext = fp.suffix.lower()
+                low_stem = fp.stem.lower()
+                if ext not in (".py", ".ps1", ".bat", ".cmd"):
+                    continue
+                # Skip MCP switcher utilities and private helpers
+                if low_stem.startswith("_") or "mcp_switch" in low_stem or "mcp-switch" in low_stem:
+                    continue
+
+                svc_id = f"script-{slugify_service_id(fp.stem)}"
+                if svc_id in self._services:
+                    continue
+
+                if ext == ".py":
+                    command = f'python "{fp}"'
+                elif ext == ".ps1":
+                    command = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{fp}"'
+                else:
+                    command = f'"{fp}"'
+
+                friendly = fp.stem.replace("_", " ").replace("-", " ").strip().title()
+                rec = ServiceRecord(
+                    id=svc_id,
+                    name=friendly,
+                    command=command,
+                    cwd=str(target_scripts_dir),
+                    auto_start=False,
+                    policy="on-demand",
+                    source="auto-script",
+                    manifest_path=str(fp),
+                )
+                rec.logs.append(f"[{_timestamp_hhmmss()}] Script detectado en {target_scripts_dir.name}")
+                self._services[svc_id] = rec
+                await self._persist_record(rec)
+                imported += 1
+
+        if imported > 0:
+            await self.event_bus.publish(
+                "service_updated",
+                {
+                    "services": self.list_services(),
+                    "detectedServices": self.discover_live_services(),
+                },
+            )
+        return imported
+
+    def discover_live_services(self) -> list[dict[str, Any]]:
+        """Passively detects active local dev/game/media servers listening on inet ports."""
+        managed_pids = {
+            rec.pid
+            for rec in self._services.values()
+            if rec.status == "RUNNING" and rec.pid is not None
+        }
+        own_pid = os.getpid()
+        own_port = int(getattr(self.settings, "port", 8765))
+
+        try:
+            connections = psutil.net_connections(kind="inet")
+        except (psutil.Error, PermissionError, OSError):
+            return []
+
+        seen_port_pid: set[tuple[int, int]] = set()
+        proc_cache: dict[int, Optional[tuple[str, list[str], int, float]]] = {}
+        detected: list[dict[str, Any]] = []
+
+        for conn in connections:
+            if conn.status != psutil.CONN_LISTEN or not conn.laddr or conn.pid is None:
+                continue
+            pid = int(conn.pid)
+            port = int(conn.laddr.port)
+            if pid in managed_pids or (pid, port) in seen_port_pid:
+                continue
+            seen_port_pid.add((pid, port))
+
+            if pid not in proc_cache:
+                try:
+                    proc = psutil.Process(pid)
+                    name = proc.name()
+                    cmdline = proc.cmdline() or [name]
+                    ram_mb = int(proc.memory_info().rss / (1024 * 1024))
+                    cpu_pct = float(proc.cpu_percent(interval=None))
+                    proc_cache[pid] = (name, cmdline, ram_mb, cpu_pct)
+                except (psutil.Error, OSError):
+                    proc_cache[pid] = None
+
+            cached = proc_cache[pid]
+            if cached is None:
+                continue
+
+            item = classify_listening_connection(
+                pid=pid,
+                port=port,
+                proc_name=cached[0],
+                cmdline=cached[1],
+                ram_mb=cached[2],
+                cpu_percent=cached[3],
+                exclude_port=own_port,
+                exclude_pid=own_pid,
+            )
+            if item is not None:
+                detected.append(item)
+
+        detected.sort(key=lambda item: (item["port"], -item["ramMb"]))
+        return detected[:16]
+
+    async def stop_detected_process(self, pid: int) -> dict[str, Any]:
+        """Safely terminates a passively discovered local server process tree."""
+        target_pid = int(pid)
+        if target_pid <= 4 or target_pid == os.getpid():
+            raise PermissionError("No se puede detener un proceso del sistema o de NodeDeck.")
+
+        try:
+            proc = psutil.Process(target_pid)
+            proc_name = proc.name()
+            if proc_name.lower() in IGNORED_SYSTEM_PROCESS_NAMES:
+                raise PermissionError(f"Proceso protegido del sistema: {proc_name}")
+        except psutil.NoSuchProcess as exc:
+            raise KeyError(f"Proceso PID {target_pid} ya no existe.") from exc
+        except psutil.AccessDenied as exc:
+            raise PermissionError(f"Sin permisos para detener PID {target_pid}.") from exc
+
+        self._terminate_process_tree(target_pid)
+        await asyncio.sleep(0.25)
+        try:
+            if psutil.pid_exists(target_pid):
+                self._kill_process_tree(target_pid)
+        except psutil.Error:
+            pass
+
+        live = self.discover_live_services()
+        await self.event_bus.publish(
+            "service_updated",
+            {
+                "services": self.list_services(),
+                "detectedServices": live,
+            },
+        )
+        return {
+            "ok": True,
+            "message": f"Proceso {proc_name} (PID {target_pid}) detenido.",
+            "detectedServices": live,
+        }
 
     def start_manifest_watcher(self) -> None:
         if self._observer is not None:
@@ -177,8 +499,6 @@ class ServiceManager:
         self._observer = observer
 
     async def shutdown(self) -> None:
-        # 1. Cleanly terminate running child process trees (ephemeral services first)
-        # so zero orphan background processes remain on exit.
         running_items = [
             (svc_id, rec)
             for svc_id, rec in self._services.items()
@@ -193,7 +513,6 @@ class ServiceManager:
                 if rec is not None and rec.pid is not None:
                     self._kill_process_tree(rec.pid)
 
-        # 2. Cancel TTL monitor loop and stop watchdog manifest observers cleanly.
         if self._ttl_task is not None:
             self._ttl_task.cancel()
             try:
@@ -287,7 +606,10 @@ class ServiceManager:
         if loaded:
             await self.event_bus.publish(
                 "service_updated",
-                {"services": self.list_services()},
+                {
+                    "services": self.list_services(),
+                    "detectedServices": self.discover_live_services(),
+                },
             )
         return loaded
 
@@ -363,7 +685,13 @@ class ServiceManager:
             return await self.start_service(svc_id)
 
         serialized = self.serialize_service(record)
-        await self.event_bus.publish("service_updated", {"services": self.list_services()})
+        await self.event_bus.publish(
+            "service_updated",
+            {
+                "services": self.list_services(),
+                "detectedServices": self.discover_live_services(),
+            },
+        )
         return serialized
 
     async def delete_service(self, service_id: str) -> dict[str, Any]:
@@ -374,7 +702,13 @@ class ServiceManager:
             await self.stop_service(service_id)
         self._services.pop(service_id, None)
         await self.db.execute("DELETE FROM services WHERE id = ?", (service_id,))
-        await self.event_bus.publish("service_updated", {"services": self.list_services()})
+        await self.event_bus.publish(
+            "service_updated",
+            {
+                "services": self.list_services(),
+                "detectedServices": self.discover_live_services(),
+            },
+        )
         return {"ok": True, "message": f"Servicio {rec.name} eliminado."}
 
     async def start_service(self, service_id: str) -> dict[str, Any]:
@@ -390,7 +724,10 @@ class ServiceManager:
         if not cwd_path.exists() or not cwd_path.is_dir():
             rec.status = "ERROR"
             rec.logs.append(f"[{_timestamp_hhmmss()}] Directorio inexistente: {rec.cwd}")
-            await self.event_bus.publish("service_updated", {"services": self.list_services()})
+            await self.event_bus.publish(
+                "service_updated",
+                {"services": self.list_services(), "detectedServices": self.discover_live_services()},
+            )
             return self.serialize_service(rec)
 
         argv = _split_command_safely(rec.command)
@@ -412,7 +749,10 @@ class ServiceManager:
             rec.status = "ERROR"
             rec.pid = None
             rec.logs.append(f"[{_timestamp_hhmmss()}] Error al iniciar: {exc}")
-            await self.event_bus.publish("service_updated", {"services": self.list_services()})
+            await self.event_bus.publish(
+                "service_updated",
+                {"services": self.list_services(), "detectedServices": self.discover_live_services()},
+            )
             return self.serialize_service(rec)
 
         rec.process = proc
@@ -426,7 +766,10 @@ class ServiceManager:
         rec.waiter_task = asyncio.create_task(self._watch_exit(rec, proc))
 
         serialized = self.serialize_service(rec)
-        await self.event_bus.publish("service_updated", {"services": self.list_services()})
+        await self.event_bus.publish(
+            "service_updated",
+            {"services": self.list_services(), "detectedServices": self.discover_live_services()},
+        )
         return serialized
 
     async def _consume_output(
@@ -465,7 +808,10 @@ class ServiceManager:
                 )
                 await self.event_bus.publish(
                     "service_updated",
-                    {"services": self.list_services()},
+                    {
+                        "services": self.list_services(),
+                        "detectedServices": self.discover_live_services(),
+                    },
                 )
 
     async def stop_service(self, service_id: str) -> dict[str, Any]:
@@ -503,7 +849,10 @@ class ServiceManager:
         rec.logs.append(f"[{_timestamp_hhmmss()}] Proceso detenido")
 
         serialized = self.serialize_service(rec)
-        await self.event_bus.publish("service_updated", {"services": self.list_services()})
+        await self.event_bus.publish(
+            "service_updated",
+            {"services": self.list_services(), "detectedServices": self.discover_live_services()},
+        )
         return serialized
 
     async def restart_service(self, service_id: str) -> dict[str, Any]:
@@ -575,6 +924,7 @@ class ServiceManager:
             "cwd": rec.cwd,
             "autoStart": rec.auto_start,
             "policy": rec.policy,
+            "source": rec.source,
             "status": rec.status,
             "cpuPercent": cpu_percent,
             "ramMb": ram_mb,

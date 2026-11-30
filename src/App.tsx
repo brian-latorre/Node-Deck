@@ -12,7 +12,9 @@ import type {
   ProjectActionType,
   RegisterScriptPayload,
   RuntimeSettings,
-  ThemeMode,
+  StorageCleanPayload,
+  StorageTier,
+  ThemeId,
   ToastMessage,
   UpdateCareerTrackPayload,
   WsEventEnvelope,
@@ -24,8 +26,13 @@ import {
   MockDataAdapter,
   probeLocalBackendHealth,
 } from './services/dataAdapter';
+import {
+  applyThemeToDocument,
+  isValidThemeId,
+  loadSavedTheme,
+  saveThemeLocally,
+} from './services/theme';
 import { invokeWindowAction, type WindowAction } from './services/windowBridge';
-import { safeGetStorage, safeSetStorage } from './utils/storage';
 import { WindowTitleBar } from './components/layout/WindowTitleBar';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { ToastStack } from './components/layout/ToastStack';
@@ -37,15 +44,15 @@ import { ControlTab } from './modules/control/ControlTab';
 import { ProjectsTab } from './modules/projects/ProjectsTab';
 import { AgentsTab } from './modules/agents/AgentsTab';
 import { IdeasTab } from './modules/ideas/IdeasTab';
+import { StorageGuardDrawer } from './modules/storage/StorageGuardDrawer';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { isInboxIdea } from './utils/ideaRouter';
-
-const THEME_STORAGE_KEY = 'nodedeck.theme';
 
 const FALLBACK_SETTINGS: RuntimeSettings = {
   mcpDirectory: 'C:\\Dev\\Tools\\mcps',
   mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
   mcpClientConfigPath: '',
+  scriptsDir: 'C:\\Dev\\Tools\\Scripts',
   transcriptPath: '',
   scanRoots: [
     'C:\\Dev\\Development',
@@ -53,18 +60,50 @@ const FALLBACK_SETTINGS: RuntimeSettings = {
   ],
   obsidianDailyDir: '',
   hideCareerBar: false,
+  theme: 'plum-rose',
+  jellyfinUrl: 'http://127.0.0.1:8096',
+  jellyfinApiKey: '',
+  jellyfinEnabled: false,
+  lowDiskThresholdGb: 20,
+  devInactiveDays: 30,
 };
-
-function loadInitialTheme(): ThemeMode {
-  const saved = safeGetStorage(THEME_STORAGE_KEY);
-  return saved === 'light' ? 'light' : 'dark';
-}
 
 function formatErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) {
     return err.message.trim();
   }
   return fallback;
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export default function App() {
@@ -77,8 +116,11 @@ export default function App() {
   );
   const [snapshot, setSnapshot] = useState<NodeDeckSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>('control');
-  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [theme, setTheme] = useState<ThemeId>(loadSavedTheme);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [storageDrawerOpen, setStorageDrawerOpen] = useState(false);
+  const [storageCleaning, setStorageCleaning] = useState(false);
+  const [storageScanning, setStorageScanning] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [isSimulatingAgents, setIsSimulatingAgents] = useState(false);
@@ -129,16 +171,26 @@ export default function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  // Sync dark/light class on <html>
+  // Apply semantic data-theme + .dark class and persist locally
   useEffect(() => {
-    const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-    safeSetStorage(THEME_STORAGE_KEY, theme);
+    applyThemeToDocument(theme);
+    saveThemeLocally(theme);
   }, [theme]);
+
+  const handleSelectTheme = useCallback(
+    (nextTheme: ThemeId) => {
+      setTheme(nextTheme);
+      setSnapshot((prev) =>
+        prev && prev.settings
+          ? { ...prev, settings: { ...prev.settings, theme: nextTheme } }
+          : prev
+      );
+      void adapter.updateSettings({ theme: nextTheme }).catch(() => {
+        // Local persistence still applied
+      });
+    },
+    [adapter]
+  );
 
   // Initial load: detect local backend safely, otherwise run MockDataAdapter
   useEffect(() => {
@@ -166,6 +218,9 @@ export default function App() {
         setAdapter(chosenAdapter);
         setSnapshot(data);
         setPendingApprovals(data.pendingApprovals ?? []);
+        if (isLocal && isValidThemeId(data.settings?.theme)) {
+          setTheme(data.settings.theme);
+        }
         setConnection((prev) => ({
           ...prev,
           mode: isLocal ? 'local' : 'mock',
@@ -184,7 +239,7 @@ export default function App() {
       }
     }
 
-    bootstrap();
+    void bootstrap();
 
     return () => {
       active = false;
@@ -199,13 +254,24 @@ export default function App() {
     const handleEvent = (envelope: WsEventEnvelope) => {
       const { type, payload } = envelope;
       if (type === 'snapshot' && payload.telemetry) {
-        setSnapshot(payload as NodeDeckSnapshot);
-        setPendingApprovals(payload.pendingApprovals ?? []);
+        const nextSnap = payload as NodeDeckSnapshot;
+        setSnapshot(nextSnap);
+        setPendingApprovals(nextSnap.pendingApprovals ?? []);
+        if (isValidThemeId(nextSnap.settings?.theme)) {
+          setTheme(nextSnap.settings.theme);
+        }
         return;
       }
-      if (type === 'service_updated' && payload.services) {
+      if (type === 'service_updated') {
         setSnapshot((prev) =>
-          prev ? { ...prev, services: payload.services ?? prev.services } : prev
+          prev
+            ? {
+                ...prev,
+                services: payload.services ?? prev.services,
+                detectedServices:
+                  payload.detectedServices ?? prev.detectedServices,
+              }
+            : prev
         );
       } else if (type === 'telemetry_updated' && payload.telemetry) {
         setSnapshot((prev) =>
@@ -224,6 +290,9 @@ export default function App() {
             : prev
         );
       } else if (type === 'settings_updated' && payload.settings) {
+        if (isValidThemeId(payload.settings.theme)) {
+          setTheme(payload.settings.theme);
+        }
         setSnapshot((prev) =>
           prev
             ? {
@@ -286,6 +355,18 @@ export default function App() {
         setSnapshot((prev) =>
           prev ? { ...prev, agents: payload.agents ?? prev.agents } : prev
         );
+      } else if (type === 'storage_updated' && payload.storage) {
+        const nextStorage = payload.storage;
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                storage: nextStorage,
+                lowDiskAlert:
+                  payload.lowDiskAlert ?? nextStorage.lowDiskAlert,
+              }
+            : prev
+        );
       } else if (type === 'approval_requested' && payload.approval) {
         const nextApproval = payload.approval;
         setPendingApprovals((prev) => [
@@ -340,6 +421,9 @@ export default function App() {
           settings: updated,
           hideCareerBar: updated.hideCareerBar,
         });
+        if (isValidThemeId(updated.theme)) {
+          setTheme(updated.theme);
+        }
         pushToast('success', 'Ajustes guardados.');
       } catch (err) {
         pushToast(
@@ -367,6 +451,18 @@ export default function App() {
     },
     [adapter, pushToast]
   );
+
+  const handleTriggerSelfUpdate = useCallback(async () => {
+    try {
+      const res = await adapter.triggerSelfUpdate();
+      pushToast(res.ok ? 'info' : 'warn', res.message);
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo iniciar actualización.')
+      );
+    }
+  }, [adapter, pushToast]);
 
   const handleHideCareerBar = useCallback(async () => {
     await handleSaveSettings({ hideCareerBar: true });
@@ -436,6 +532,9 @@ export default function App() {
         setAdapter(localAdapter);
         setSnapshot(fresh);
         setPendingApprovals(fresh.pendingApprovals ?? []);
+        if (isValidThemeId(fresh.settings?.theme)) {
+          setTheme(fresh.settings.theme);
+        }
         setConnection((prev) => ({
           ...prev,
           mode: 'local',
@@ -480,7 +579,9 @@ export default function App() {
   const handleWindowAction = useCallback(
     async (action: WindowAction) => {
       const result = await invokeWindowAction(action);
-      pushToast('info', result.message);
+      if (!result.silent && result.message) {
+        pushToast('info', result.message);
+      }
     },
     [pushToast]
   );
@@ -508,6 +609,26 @@ export default function App() {
         pushToast('success', `${updated.name} ${verb}.`);
       } catch (err) {
         pushToast('error', formatErrorMessage(err, 'Error en servicio.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleStopDetectedService = useCallback(
+    async (pid: number) => {
+      try {
+        const res = await adapter.stopDetectedService(pid);
+        if (res.detectedServices) {
+          setSnapshot((prev) =>
+            prev ? { ...prev, detectedServices: res.detectedServices } : prev
+          );
+        }
+        pushToast(res.ok ? 'success' : 'warn', res.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo detener el proceso.')
+        );
       }
     },
     [adapter, pushToast]
@@ -625,15 +746,15 @@ export default function App() {
     }
   }, [adapter, pushToast]);
 
-  const handleToggleSimulatedLock = useCallback(async () => {
+  const handleToggleLockOverride = useCallback(async () => {
     try {
       const currentCount = snapshot?.agents.activeAgentsCount ?? 0;
-      const nextAgents = await adapter.setSimulatedActiveAgents(
+      const nextAgents = await adapter.setAgentsLockOverride(
         currentCount > 0 ? 0 : 1
       );
       setSnapshot((prev) => (prev ? { ...prev, agents: nextAgents } : prev));
     } catch (err) {
-      pushToast('error', formatErrorMessage(err, 'Error en simulación.'));
+      pushToast('error', formatErrorMessage(err, 'Error cambiando bloqueo.'));
     }
   }, [adapter, snapshot?.agents.activeAgentsCount, pushToast]);
 
@@ -650,6 +771,44 @@ export default function App() {
         pushToast(result.ok ? 'success' : 'error', result.message);
       } catch (err) {
         pushToast('error', formatErrorMessage(err, 'Error en proyecto.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleCopyProjectContext = useCallback(
+    async (projectId: string) => {
+      try {
+        const res = await adapter.getProjectContext(projectId);
+        const copied = await copyTextSafe(res.markdown);
+        if (copied) {
+          pushToast(
+            'success',
+            `Contexto de ${res.projectName} copiado (${res.charCount} car.).`
+          );
+        } else {
+          pushToast('warn', 'No se pudo copiar al portapapeles.');
+        }
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'Error al exportar contexto.')
+        );
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleCreateProjectCheckpoint = useCallback(
+    async (projectId: string) => {
+      try {
+        const res = await adapter.createProjectCheckpoint(projectId);
+        pushToast(res.ok ? 'success' : 'warn', res.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'Error al crear checkpoint Git.')
+        );
       }
     },
     [adapter, pushToast]
@@ -713,7 +872,12 @@ export default function App() {
       setSnapshot((prev) =>
         prev ? { ...prev, ideas: result.updatedIdeas } : prev
       );
-      pushToast('success', `${result.movedCount} notas clasificadas.`);
+      pushToast(
+        result.movedCount > 0 ? 'success' : 'info',
+        result.movedCount > 0
+          ? `${result.movedCount} notas clasificadas.`
+          : 'Sin coincidencias exactas en inbox.'
+      );
     } catch (err) {
       pushToast('error', formatErrorMessage(err, 'Error al clasificar inbox.'));
     }
@@ -815,9 +979,116 @@ export default function App() {
     [adapter, pushToast]
   );
 
+  const handleScanStorage = useCallback(async () => {
+    setStorageScanning(true);
+    try {
+      const next = await adapter.scanStorage();
+      setSnapshot((prev) =>
+        prev
+          ? { ...prev, storage: next, lowDiskAlert: next.lowDiskAlert }
+          : prev
+      );
+      pushToast('info', `Disco escaneado · ${next.disk.freeGb.toFixed(1)} GB libres.`);
+    } catch (err) {
+      pushToast('error', formatErrorMessage(err, 'Error al escanear disco.'));
+    } finally {
+      setStorageScanning(false);
+    }
+  }, [adapter, pushToast]);
+
+  const handleCleanStorage = useCallback(
+    async (payload: StorageCleanPayload) => {
+      setStorageCleaning(true);
+      try {
+        const res = await adapter.cleanStorage(payload);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                storage: res.storage,
+                lowDiskAlert: res.storage.lowDiskAlert,
+              }
+            : prev
+        );
+        const freedLabel =
+          res.freedMb >= 1024
+            ? `${(res.freedMb / 1024).toFixed(2)} GB`
+            : `${Math.round(res.freedMb)} MB`;
+        const skippedSuffix =
+          res.skippedCount > 0 ? ` (${res.skippedCount} omitidos)` : '';
+        pushToast('success', `Liberados ${freedLabel}${skippedSuffix}.`);
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al limpiar caché.'));
+      } finally {
+        setStorageCleaning(false);
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleQuickCleanStorage = useCallback(() => {
+    void handleCleanStorage({
+      categories: ['media_caches', 'safe_temps'],
+      confirmDevArtifacts: false,
+      includeJellyfin: true,
+    });
+  }, [handleCleanStorage]);
+
+  const handleAddStorageTarget = useCallback(
+    async (label: string, path: string, tier: StorageTier) => {
+      try {
+        const next = await adapter.addStorageTarget(label, path, tier);
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, storage: next, lowDiskAlert: next.lowDiskAlert }
+            : prev
+        );
+        pushToast('success', `Carpeta "${label}" agregada.`);
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'No se pudo agregar carpeta.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleToggleStorageTarget = useCallback(
+    async (targetId: string, enabled: boolean) => {
+      try {
+        const next = await adapter.toggleStorageTarget(targetId, enabled);
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, storage: next, lowDiskAlert: next.lowDiskAlert }
+            : prev
+        );
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error actualizando objetivo.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleDeleteStorageTarget = useCallback(
+    async (targetId: string) => {
+      try {
+        const next = await adapter.deleteStorageTarget(targetId);
+        setSnapshot((prev) =>
+          prev
+            ? { ...prev, storage: next, lowDiskAlert: next.lowDiskAlert }
+            : prev
+        );
+        pushToast('info', 'Carpeta eliminada.');
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al eliminar carpeta.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
   const runningServicesCount = useMemo(
-    () => snapshot?.services.filter((s) => s.status === 'RUNNING').length ?? 0,
-    [snapshot?.services]
+    () =>
+      (snapshot?.services.filter((s) => s.status === 'RUNNING').length ?? 0) +
+      (snapshot?.detectedServices?.length ?? 0),
+    [snapshot?.services, snapshot?.detectedServices]
   );
 
   const inboxIdeasCount = useMemo(
@@ -829,18 +1100,27 @@ export default function App() {
     snapshot?.hideCareerBar || snapshot?.settings?.hideCareerBar
   );
 
+  const lowDiskAlert = Boolean(
+    snapshot?.storage?.lowDiskAlert ?? snapshot?.lowDiskAlert
+  );
+
+  const customStorageTargets = useMemo(
+    () => (snapshot?.storage?.targets ?? []).filter((t) => t.custom),
+    [snapshot?.storage?.targets]
+  );
+
   return (
     <div className="w-screen h-screen overflow-hidden flex flex-col bg-[var(--nd-bg)] text-[var(--nd-fg)] select-none">
       {/* Pinned Top Window Chrome */}
       <WindowTitleBar
         connection={connection}
         idleGuard={snapshot?.idleGuard ?? { armed: false, timeoutSeconds: 60 }}
+        lowDiskAlert={lowDiskAlert}
         theme={theme}
         onReconnect={handleReconnect}
         onToggleIdleGuard={handleToggleIdleGuard}
-        onToggleTheme={() =>
-          setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
-        }
+        onOpenStorageDrawer={() => setStorageDrawerOpen(true)}
+        onSelectTheme={handleSelectTheme}
         onOpenSettings={() => setSettingsOpen(true)}
         onWindowAction={handleWindowAction}
       />
@@ -911,11 +1191,18 @@ export default function App() {
                 <ControlTab
                   telemetry={snapshot.telemetry}
                   services={snapshot.services}
+                  detectedServices={snapshot.detectedServices ?? []}
                   mcpServers={snapshot.mcpServers}
                   mcpProfiles={snapshot.mcpProfiles}
+                  storage={snapshot.storage}
+                  storageCleaning={storageCleaning}
+                  storageScanning={storageScanning}
                   activeAgentsCount={snapshot.agents.activeAgentsCount}
                   connectionMode={connection.mode}
                   onControlService={handleControlService}
+                  onStopDetectedService={(pid) =>
+                    void handleStopDetectedService(pid)
+                  }
                   onFetchServiceLogs={handleFetchServiceLogs}
                   onRegisterScript={handleRegisterScript}
                   onToggleMcpServer={handleToggleMcpServer}
@@ -926,8 +1213,11 @@ export default function App() {
                   }
                   onDeleteMcpProfile={(id) => void handleDeleteMcpProfile(id)}
                   onSafeRestartClient={handleSafeRestartClient}
-                  onToggleSimulatedLock={handleToggleSimulatedLock}
+                  onToggleLockOverride={() => void handleToggleLockOverride()}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  onScanStorage={() => void handleScanStorage()}
+                  onQuickCleanStorage={handleQuickCleanStorage}
+                  onOpenStorageDrawer={() => setStorageDrawerOpen(true)}
                 />
               </TabErrorBoundary>
             )}
@@ -937,6 +1227,8 @@ export default function App() {
                 <ProjectsTab
                   projects={snapshot.projects}
                   onProjectAction={handleProjectAction}
+                  onCopyProjectContext={handleCopyProjectContext}
+                  onCreateProjectCheckpoint={handleCreateProjectCheckpoint}
                 />
               </TabErrorBoundary>
             )}
@@ -974,10 +1266,32 @@ export default function App() {
       <SettingsDrawer
         open={settingsOpen}
         settings={snapshot?.settings ?? FALLBACK_SETTINGS}
+        customStorageTargets={customStorageTargets}
+        activeTheme={theme}
+        onSelectTheme={handleSelectTheme}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onValidate={handleValidateSettings}
+        onTriggerSelfUpdate={handleTriggerSelfUpdate}
+        onAddStorageTarget={handleAddStorageTarget}
+        onDeleteStorageTarget={handleDeleteStorageTarget}
       />
+
+      {/* Slide-over Storage & Media Guard Drawer */}
+      {snapshot?.storage && (
+        <StorageGuardDrawer
+          open={storageDrawerOpen}
+          storage={snapshot.storage}
+          cleaning={storageCleaning}
+          scanning={storageScanning}
+          onClose={() => setStorageDrawerOpen(false)}
+          onScan={() => void handleScanStorage()}
+          onClean={handleCleanStorage}
+          onToggleTarget={handleToggleStorageTarget}
+          onAddTarget={handleAddStorageTarget}
+          onDeleteTarget={handleDeleteStorageTarget}
+        />
+      )}
 
       {/* Compact Floating Level 2 Approval Overlay */}
       <ApprovalBanner

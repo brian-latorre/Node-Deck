@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import logging
 import os
 import threading
@@ -19,16 +20,82 @@ from app.desktop.monitors import (
 
 logger = logging.getLogger("nodedeck.desktop.window")
 
-# Win32 window style constants for borderless native resizing without title bar chrome
+# Win32 window styles preserving full Aero Snap / Win+Arrow / resizing semantics
 GWL_STYLE = -16
+GWLP_WNDPROC = -4
+WS_CAPTION = 0x00C00000
 WS_THICKFRAME = 0x00040000
 WS_MINIMIZEBOX = 0x00020000
 WS_MAXIMIZEBOX = 0x00010000
+
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
 SWP_NOACTIVATE = 0x0010
+
+SW_MAXIMIZE = 3
+SW_RESTORE = 9
+
+# Win32 messages & hit-test constants for borderless native resizing + Aero Snap
+WM_NCCALCSIZE = 0x0083
+WM_NCHITTEST = 0x0084
+WM_NCLBUTTONDOWN = 0x00A1
+WM_GETMINMAXINFO = 0x0024
+
+HTCLIENT = 1
+HTCAPTION = 2
+HTLEFT = 10
+HTRIGHT = 11
+HTTOP = 12
+HTTOPLEFT = 13
+HTTOPRIGHT = 14
+HTBOTTOM = 15
+HTBOTTOMLEFT = 16
+HTBOTTOMRIGHT = 17
+
+MONITOR_DEFAULTTONEAREST = 2
+RESIZE_BORDER_PX = 6
+BOUNDS_SAVE_DEBOUNCE_SECONDS = 0.8
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class _MINMAXINFO(ctypes.Structure):
+    _fields_ = [
+        ("ptReserved", _POINT),
+        ("ptMaxSize", _POINT),
+        ("ptMaxPosition", _POINT),
+        ("ptMinTrackSize", _POINT),
+        ("ptMaxTrackSize", _POINT),
+    ]
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgrc", _RECT * 3),
+        ("lppos", ctypes.c_void_p),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 def resolve_webview2_storage_dir() -> Path:
@@ -65,17 +132,206 @@ def _extract_hwnd(window: Any) -> Optional[int]:
         return None
 
 
+def compute_nchittest_region(
+    cursor_x: int,
+    cursor_y: int,
+    win_left: int,
+    win_top: int,
+    win_right: int,
+    win_bottom: int,
+    *,
+    border_px: int = RESIZE_BORDER_PX,
+    is_maximized: bool = False,
+) -> int:
+    """Pure hit-test calculation for 6px border resizing on all 4 edges and 4 corners."""
+    if is_maximized:
+        return HTCLIENT
+
+    on_left = win_left <= cursor_x < (win_left + border_px)
+    on_right = (win_right - border_px) <= cursor_x <= win_right
+    on_top = win_top <= cursor_y < (win_top + border_px)
+    on_bottom = (win_bottom - border_px) <= cursor_y <= win_bottom
+
+    if on_top and on_left:
+        return HTTOPLEFT
+    if on_top and on_right:
+        return HTTOPRIGHT
+    if on_bottom and on_left:
+        return HTBOTTOMLEFT
+    if on_bottom and on_right:
+        return HTBOTTOMRIGHT
+    if on_left:
+        return HTLEFT
+    if on_right:
+        return HTRIGHT
+    if on_top:
+        return HTTOP
+    if on_bottom:
+        return HTBOTTOM
+    return HTCLIENT
+
+
+def _signed_loword(value: int) -> int:
+    low = value & 0xFFFF
+    return low - 0x10000 if low >= 0x8000 else low
+
+
+def _signed_hiword(value: int) -> int:
+    high = (value >> 16) & 0xFFFF
+    return high - 0x10000 if high >= 0x8000 else high
+
+
+class _Win32AeroSnapSubclass:
+    """
+    Subclasses the native Win32 HWND so a custom-chrome pywebview window retains:
+      - WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION
+      - Zero default white title bar via WM_NCCALCSIZE (clamping maximized rect to rcWork)
+      - Smooth 6px edge/corner resizing via WM_NCHITTEST
+      - Native Windows 11 Aero Snap, Snap Layouts & Win+Arrow shortcuts
+    """
+
+    def __init__(self, hwnd: int) -> None:
+        self.hwnd = hwnd
+        self._installed = False
+        self._orig_wndproc: Optional[int] = None
+        self._wndproc_ref: Any = None
+
+    def install(self) -> bool:
+        if os.name != "nt" or not self.hwnd or self._installed:
+            return self._installed
+        try:
+            user32 = ctypes.windll.user32
+            is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+            LRESULT = ctypes.c_int64 if is_64 else ctypes.c_long
+            WPARAM = ctypes.c_uint64 if is_64 else ctypes.c_uint32
+            LPARAM = ctypes.c_int64 if is_64 else ctypes.c_long
+            LONG_PTR = ctypes.c_int64 if is_64 else ctypes.c_long
+
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+            set_long_ptr = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+            get_long_ptr = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+            set_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+            set_long_ptr.restype = LONG_PTR
+            get_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long_ptr.restype = LONG_PTR
+
+            user32.CallWindowProcW.argtypes = [
+                LONG_PTR,
+                wintypes.HWND,
+                wintypes.UINT,
+                WPARAM,
+                LPARAM,
+            ]
+            user32.CallWindowProcW.restype = LRESULT
+
+            # Preserve WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION for Aero Snap
+            style = int(get_long_ptr(self.hwnd, GWL_STYLE))
+            next_style = style | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION
+            if next_style != style:
+                set_long_ptr(self.hwnd, GWL_STYLE, next_style)
+
+            def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+                if msg == WM_NCCALCSIZE and wparam != 0:
+                    params = ctypes.cast(lparam, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
+                    if user32.IsZoomed(hwnd):
+                        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                        if hmon:
+                            mi = _MONITORINFO()
+                            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                                params.rgrc[0].left = mi.rcWork.left
+                                params.rgrc[0].top = mi.rcWork.top
+                                params.rgrc[0].right = mi.rcWork.right
+                                params.rgrc[0].bottom = mi.rcWork.bottom
+                    return 0
+
+                if msg == WM_GETMINMAXINFO and lparam != 0:
+                    mmi = ctypes.cast(lparam, ctypes.POINTER(_MINMAXINFO)).contents
+                    mmi.ptMinTrackSize.x = MIN_WINDOW_WIDTH
+                    mmi.ptMinTrackSize.y = MIN_WINDOW_HEIGHT
+                    hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                    if hmon:
+                        mi = _MONITORINFO()
+                        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                            mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left
+                            mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top
+                            mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left
+                            mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top
+                    return 0
+
+                if msg == WM_NCHITTEST:
+                    rect = _RECT()
+                    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        cx = _signed_loword(lparam)
+                        cy = _signed_hiword(lparam)
+                        hit = compute_nchittest_region(
+                            cx,
+                            cy,
+                            rect.left,
+                            rect.top,
+                            rect.right,
+                            rect.bottom,
+                            border_px=RESIZE_BORDER_PX,
+                            is_maximized=bool(user32.IsZoomed(hwnd)),
+                        )
+                        if hit != HTCLIENT:
+                            return hit
+
+                return int(user32.CallWindowProcW(self._orig_wndproc, hwnd, msg, wparam, lparam))
+
+            self._wndproc_ref = WNDPROC(_wndproc)
+            fn_ptr = ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value
+            if not fn_ptr:
+                return False
+
+            prev = int(set_long_ptr(self.hwnd, GWLP_WNDPROC, fn_ptr))
+            if not prev:
+                return False
+
+            self._orig_wndproc = prev
+            self._installed = True
+
+            # Force Windows to recalculate non-client frame immediately
+            user32.SetWindowPos(
+                self.hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("No se pudo instalar subclass Aero Snap Win32: %s", exc)
+            return False
+
+    def uninstall(self) -> None:
+        if os.name != "nt" or not self._installed or not self._orig_wndproc:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+            set_long_ptr = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+            set_long_ptr(self.hwnd, GWLP_WNDPROC, self._orig_wndproc)
+        except Exception:
+            pass
+        finally:
+            self._installed = False
+            self._orig_wndproc = None
+            self._wndproc_ref = None
+
+
 def apply_win32_resizable_frame(hwnd: Optional[int]) -> bool:
-    """
-    Ensures a frameless WebView2 window on Windows keeps WS_THICKFRAME + MIN/MAX styles
-    so all 4 edges and corners remain smoothly resizable via native Win32 hit-testing.
-    """
+    """Fallback style-only helper preserving WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION."""
     if os.name != "nt" or not hwnd:
         return False
     try:
         user32 = ctypes.windll.user32
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        next_style = style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        next_style = style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CAPTION
         if next_style != style:
             user32.SetWindowLongW(hwnd, GWL_STYLE, next_style)
             user32.SetWindowPos(
@@ -89,7 +345,21 @@ def apply_win32_resizable_frame(hwnd: Optional[int]) -> bool:
             )
         return True
     except Exception as exc:
-        logger.debug("No se pudo aplicar WS_THICKFRAME: %s", exc)
+        logger.debug("No se pudo aplicar estilos Win32: %s", exc)
+        return False
+
+
+def start_native_window_drag(hwnd: Optional[int]) -> bool:
+    """Initiates native Windows Aero Snap drag via ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.ReleaseCapture()
+        user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
+        return True
+    except Exception as exc:
+        logger.debug("start_native_window_drag falló: %s", exc)
         return False
 
 
@@ -115,13 +385,14 @@ def move_and_resize_win32(hwnd: Optional[int], x: int, y: int, width: int, heigh
 
 
 class DesktopWindowController:
-    """Manages frameless pywebview window lifecycle, work-area maximize, docking, and persistence."""
+    """Manages frameless pywebview window lifecycle, Aero Snap subclassing, docking, and debounced persistence."""
 
     def __init__(
         self,
         url: str,
         *,
         on_bounds_changed: Optional[Callable[[int, int, int, int], None]] = None,
+        bounds_debounce_seconds: float = BOUNDS_SAVE_DEBOUNCE_SECONDS,
     ) -> None:
         self.url = url
         self._window: Any = None
@@ -129,6 +400,10 @@ class DesktopWindowController:
         self._visible = True
         self._maximized = False
         self._on_bounds_changed = on_bounds_changed
+        self._bounds_debounce_seconds = max(0.05, float(bounds_debounce_seconds))
+        self._bounds_timer: Optional[threading.Timer] = None
+        self._pending_bounds: Optional[tuple[int, int, int, int]] = None
+        self._subclass: Optional[_Win32AeroSnapSubclass] = None
         self._last_dock: DockRect = compute_dock_geometry(
             enumerate_work_areas(), logical_size=(os.name == "nt")
         )
@@ -144,10 +419,24 @@ class DesktopWindowController:
             self._window = window
 
     def configure_native_frame(self) -> bool:
-        """Applies WS_THICKFRAME so borderless edges remain smoothly resizable on Windows."""
+        """Installs Win32 Aero Snap subclass (WM_NCCALCSIZE + WM_NCHITTEST) with style fallback."""
         with self._lock:
             hwnd = _extract_hwnd(self._window)
+        if not hwnd:
+            return False
+
+        subclass = _Win32AeroSnapSubclass(hwnd)
+        if subclass.install():
+            with self._lock:
+                self._subclass = subclass
+            return True
         return apply_win32_resizable_frame(hwnd)
+
+    def start_native_drag(self) -> bool:
+        """Starts native Win32 caption drag so Windows 11 Snap Layouts & edge snapping work."""
+        with self._lock:
+            hwnd = _extract_hwnd(self._window)
+        return start_native_window_drag(hwnd)
 
     def set_initial_normal_bounds(self, x: int, y: int, width: int, height: int) -> None:
         with self._lock:
@@ -158,21 +447,44 @@ class DesktopWindowController:
                 max(MIN_WINDOW_HEIGHT, int(height)),
             )
 
+    def _flush_debounced_bounds(self) -> None:
+        callback = None
+        bounds: Optional[tuple[int, int, int, int]] = None
+        with self._lock:
+            bounds = self._pending_bounds
+            self._pending_bounds = None
+            self._bounds_timer = None
+            callback = self._on_bounds_changed
+        if callback is not None and bounds is not None:
+            try:
+                callback(*bounds)
+            except Exception as exc:
+                logger.debug("No se pudieron guardar límites de ventana: %s", exc)
+
     def record_user_bounds(self, x: int, y: int, width: int, height: int) -> None:
-        """Persists user-chosen normal window bounds (ignored while work-area maximized)."""
+        """Silently debounces (800ms) saving normal user bounds in SQLite with zero UI toast spam."""
         if width < MIN_WINDOW_WIDTH or height < MIN_WINDOW_HEIGHT:
             return
-        callback = None
         with self._lock:
             if self._maximized:
                 return
-            self._normal_bounds = (int(x), int(y), int(width), int(height))
-            callback = self._on_bounds_changed
-        if callback is not None:
-            try:
-                callback(int(x), int(y), int(width), int(height))
-            except Exception as exc:
-                logger.debug("No se pudieron guardar límites de ventana: %s", exc)
+            if os.name == "nt":
+                hwnd = _extract_hwnd(self._window)
+                if hwnd and ctypes.windll.user32.IsZoomed(hwnd):
+                    return
+            rect = (int(x), int(y), int(width), int(height))
+            self._normal_bounds = rect
+            self._pending_bounds = rect
+            if self._bounds_timer is not None:
+                self._bounds_timer.cancel()
+            if self._on_bounds_changed is not None:
+                timer = threading.Timer(
+                    self._bounds_debounce_seconds,
+                    self._flush_debounced_bounds,
+                )
+                timer.daemon = True
+                self._bounds_timer = timer
+                timer.start()
 
     def compute_current_dock(self, *, logical_size: Optional[bool] = None) -> DockRect:
         use_logical = (os.name == "nt") if logical_size is None else logical_size
@@ -250,13 +562,26 @@ class DesktopWindowController:
 
     def toggle_maximize(self) -> bool:
         """
-        Toggles cleanly between Work-Area Maximize (strictly rcWork, respecting the taskbar
-        and never entering borderless fullscreen) and the user's saved normal bounds.
+        Toggles cleanly between native Work-Area Maximize (clamped to rcWork via WM_NCCALCSIZE /
+        WM_GETMINMAXINFO on Windows) and the user's normal bounds.
         """
         monitors = enumerate_work_areas()
         with self._lock:
             if self._window is None:
                 return False
+
+            if os.name == "nt" and self._subclass is not None:
+                hwnd = _extract_hwnd(self._window)
+                if hwnd:
+                    user32 = ctypes.windll.user32
+                    if user32.IsZoomed(hwnd):
+                        user32.ShowWindow(hwnd, SW_RESTORE)
+                        self._maximized = False
+                    else:
+                        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+                        self._maximized = True
+                    return self._maximized
+
             if self._maximized:
                 rx, ry, rw, rh = clamp_window_rect(
                     *self._normal_bounds, monitors=monitors
@@ -273,7 +598,6 @@ class DesktopWindowController:
                     current_y=cur_y + cur_h // 2,
                     logical_size=False,
                 )
-                # Use physical SetWindowPos on Windows so work-area maximize aligns pixel-exact with rcWork
                 self._apply_rect_locked(
                     work_rect.x,
                     work_rect.y,
@@ -295,6 +619,10 @@ class DesktopWindowController:
         with self._lock:
             if self._window is not None:
                 self._maximized = False
+                if os.name == "nt":
+                    hwnd = _extract_hwnd(self._window)
+                    if hwnd and ctypes.windll.user32.IsZoomed(hwnd):
+                        ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
                 try:
                     self._window.show()
                 except Exception:
@@ -341,6 +669,12 @@ class DesktopWindowController:
 
     def destroy(self) -> None:
         with self._lock:
+            if self._bounds_timer is not None:
+                self._bounds_timer.cancel()
+                self._bounds_timer = None
+            if self._subclass is not None:
+                self._subclass.uninstall()
+                self._subclass = None
             if self._window is not None:
                 try:
                     self._window.destroy()
@@ -350,10 +684,13 @@ class DesktopWindowController:
 
 
 class WindowBridgeApi:
-    """JS bridge exposed as window.pywebview.api for WindowTitleBar controls."""
+    """JS bridge exposed as window.pywebview.api for WindowTitleBar controls & native Aero Snap drag."""
 
     def __init__(self, controller: DesktopWindowController) -> None:
         self._controller = controller
+
+    def start_native_drag(self) -> dict[str, Any]:
+        return {"ok": self._controller.start_native_drag()}
 
     def minimize(self) -> dict[str, Any]:
         self._controller.minimize()

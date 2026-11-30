@@ -1,3 +1,10 @@
+export type ThemeId =
+  | 'plum-rose'
+  | 'obsidian-graphite'
+  | 'midnight-indigo'
+  | 'alabaster-plum'
+  | 'paper-minimal';
+
 export type ThemeMode = 'dark' | 'light';
 
 export type NavTabId = 'control' | 'projects' | 'agents' | 'ideas';
@@ -17,10 +24,17 @@ export interface RuntimeSettings {
   mcpDirectory: string;
   mcpSwitchScript: string;
   mcpClientConfigPath: string;
+  scriptsDir?: string;
   transcriptPath: string;
   scanRoots: string[];
   obsidianDailyDir: string;
   hideCareerBar: boolean;
+  theme?: ThemeId;
+  jellyfinUrl?: string;
+  jellyfinApiKey?: string;
+  jellyfinEnabled?: boolean;
+  lowDiskThresholdGb?: number;
+  devInactiveDays?: number;
 }
 
 export interface PathValidationItem {
@@ -72,12 +86,25 @@ export interface ServiceItem {
   cwd: string;
   autoStart: boolean;
   policy?: ServicePolicy;
+  source?: string;
   status: ServiceStatus;
   cpuPercent: number;
   ramMb: number;
   pid: number | null;
   uptimeSeconds: number;
   logs: string[];
+}
+
+export interface DetectedServiceItem {
+  id: string;
+  name: string;
+  processName: string;
+  port: number;
+  pid: number;
+  ramMb: number;
+  cpuPercent: number;
+  url: string | null;
+  cmdline: string;
 }
 
 export interface RegisterScriptPayload {
@@ -154,6 +181,8 @@ export interface SubagentNode {
   currentTarget: string;
   pid?: number;
   ramMb?: number;
+  cpuPercent?: number;
+  subprocessCount?: number;
   elapsedSeconds?: number;
   kind?: 'host' | 'mcp';
 }
@@ -271,15 +300,122 @@ export interface ActionResult {
   message: string;
 }
 
+export interface ProjectContextResponse {
+  ok: boolean;
+  projectId: string;
+  projectName: string;
+  markdown: string;
+  charCount: number;
+}
+
+export interface GitCheckpointResponse {
+  ok: boolean;
+  created: boolean;
+  label: string | null;
+  message: string;
+}
+
+export interface StopDetectedServiceResult extends ActionResult {
+  detectedServices?: DetectedServiceItem[];
+}
+
 export interface ServiceLogsResponse {
   serviceId: string;
   status: ServiceStatus | string;
   lines: string[];
 }
 
+export type StorageTier = 'media_caches' | 'safe_temps' | 'dev_artifacts';
+
+export interface StorageDiskInfo {
+  drive: string;
+  totalGb: number;
+  usedGb: number;
+  freeGb: number;
+  usedPercent: number;
+  thresholdGb: number;
+}
+
+export interface JellyfinStatus {
+  enabled: boolean;
+  configured: boolean;
+  online: boolean;
+  serverName: string | null;
+  version: string | null;
+  activeStreams: number;
+  activeTranscodes: number;
+  error: string | null;
+}
+
+export interface StorageTargetItem {
+  id: string;
+  label: string;
+  path: string;
+  tier: StorageTier;
+  level: 1 | 2;
+  exists: boolean;
+  enabled: boolean;
+  custom: boolean;
+  bytes: number;
+  sizeMb: number;
+  fileCount: number;
+  appLock: string | null;
+  lockedReason: string | null;
+}
+
+export interface StorageScanState {
+  disk: StorageDiskInfo;
+  lowDiskAlert: boolean;
+  reclaimableBytes: number;
+  reclaimableMb: number;
+  reclaimableGb: number;
+  reclaimableMbByCategory: Record<StorageTier, number>;
+  devInactiveDays: number;
+  runningMediaApps: string[];
+  jellyfin: JellyfinStatus;
+  targets: StorageTargetItem[];
+  scannedAt: string;
+}
+
+export interface StorageCleanTargetResult {
+  id: string;
+  label: string;
+  tier: StorageTier;
+  freedBytes: number;
+  deletedCount: number;
+  skippedCount: number;
+  skipped: string | null;
+  detail: string | null;
+}
+
+export interface StorageCleanPayload {
+  categories?: StorageTier[];
+  targetIds?: string[];
+  confirmDevArtifacts?: boolean;
+  includeJellyfin?: boolean;
+}
+
+export interface StorageCleanResponse {
+  ok: boolean;
+  freedBytes: number;
+  freedMb: number;
+  deletedCount: number;
+  skippedCount: number;
+  results: StorageCleanTargetResult[];
+  jellyfin: {
+    ok: boolean;
+    triggeredTasks?: string[];
+    skipped?: string | null;
+    detail?: string;
+    activeTranscodes?: number;
+  } | null;
+  storage: StorageScanState;
+}
+
 export interface NodeDeckSnapshot {
   telemetry: LocalTelemetry;
   services: ServiceItem[];
+  detectedServices?: DetectedServiceItem[];
   mcpServers: McpServer[];
   mcpProfiles: McpProfile[];
   projects: ProjectEntry[];
@@ -291,6 +427,8 @@ export interface NodeDeckSnapshot {
   pendingApprovals?: PendingApproval[];
   settings?: RuntimeSettings;
   hideCareerBar?: boolean;
+  storage?: StorageScanState;
+  lowDiskAlert?: boolean;
 }
 
 export type WsEventType =
@@ -307,6 +445,7 @@ export type WsEventType =
   | 'career_updated'
   | 'idle_guard_updated'
   | 'settings_updated'
+  | 'storage_updated'
   | 'agent_action_toast';
 
 export interface WsEventPayload extends Partial<NodeDeckSnapshot> {
@@ -349,6 +488,7 @@ export interface INodeDeckAdapter {
     serviceId: string,
     action: 'start' | 'stop' | 'restart'
   ): Promise<ServiceItem>;
+  stopDetectedService(pid: number): Promise<StopDetectedServiceResult>;
   getServiceLogs(serviceId: string, lines?: number): Promise<ServiceLogsResponse>;
   registerScript(payload: RegisterScriptPayload): Promise<ServiceItem>;
   toggleMcpServer(serverId: string): Promise<McpServer[]>;
@@ -368,10 +508,14 @@ export interface INodeDeckAdapter {
   deleteMcpProfile(profileId: string): Promise<McpProfile[]>;
   safeRestartClient(): Promise<ActionResult>;
   setSimulatedActiveAgents(count: number): Promise<AgentOrchestrationState>;
+  setAgentsLockOverride(overrideCount: number | null): Promise<AgentOrchestrationState>;
   runProjectAction(
     projectId: string,
     action: ProjectActionType
   ): Promise<ActionResult>;
+  getProjectContext(projectId: string): Promise<ProjectContextResponse>;
+  createProjectCheckpoint(projectId: string): Promise<GitCheckpointResponse>;
+  triggerSelfUpdate(): Promise<ActionResult>;
   triggerAgentSimulation(
     onTick: (state: AgentOrchestrationState) => void
   ): () => void;
@@ -392,4 +536,16 @@ export interface INodeDeckAdapter {
   deleteCareerTrack(
     trackId: string
   ): Promise<{ tracks: CareerTrack[]; activeId: string }>;
+  scanStorage(): Promise<StorageScanState>;
+  cleanStorage(payload: StorageCleanPayload): Promise<StorageCleanResponse>;
+  addStorageTarget(
+    label: string,
+    path: string,
+    tier: StorageTier
+  ): Promise<StorageScanState>;
+  toggleStorageTarget(
+    targetId: string,
+    enabled?: boolean
+  ): Promise<StorageScanState>;
+  deleteStorageTarget(targetId: string): Promise<StorageScanState>;
 }

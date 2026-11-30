@@ -3,6 +3,7 @@ import type {
   AgentOrchestrationState,
   CareerTrack,
   ConnectionState,
+  GitCheckpointResponse,
   IdeaNote,
   IdleGuardState,
   INodeDeckAdapter,
@@ -13,10 +14,18 @@ import type {
   NodeDeckSnapshot,
   PathValidationItem,
   ProjectActionType,
+  ProjectContextResponse,
   RegisterScriptPayload,
   RuntimeSettings,
   ServiceItem,
   ServiceLogsResponse,
+  StopDetectedServiceResult,
+  StorageCleanPayload,
+  StorageCleanResponse,
+  StorageCleanTargetResult,
+  StorageScanState,
+  StorageTargetItem,
+  StorageTier,
   UpdateCareerTrackPayload,
   WsEventEnvelope,
 } from '../types/nodedeck';
@@ -35,6 +44,7 @@ const DEFAULT_MOCK_SETTINGS: RuntimeSettings = {
   mcpDirectory: 'C:\\Dev\\Tools\\mcps',
   mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
   mcpClientConfigPath: '',
+  scriptsDir: 'C:\\Dev\\Tools\\Scripts',
   transcriptPath: '',
   scanRoots: [
     'C:\\Dev\\Development',
@@ -42,7 +52,88 @@ const DEFAULT_MOCK_SETTINGS: RuntimeSettings = {
   ],
   obsidianDailyDir: '',
   hideCareerBar: false,
+  theme: 'plum-rose',
+  jellyfinUrl: 'http://127.0.0.1:8096',
+  jellyfinApiKey: '',
+  jellyfinEnabled: true,
+  lowDiskThresholdGb: 20,
+  devInactiveDays: 30,
 };
+
+function isDangerousStoragePathClient(rawPath: string): string | null {
+  const clean = rawPath.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  if (!clean) return 'La ruta es obligatoria.';
+  if (/^[a-z]:$/.test(clean) || clean === '') {
+    return 'No se permite la raíz de una unidad.';
+  }
+  const winMatch = clean.match(/^([a-z]):\\(.*)$/);
+  if (winMatch) {
+    const parts = winMatch[2].split('\\').filter(Boolean);
+    if (parts.length === 0) return 'No se permite la raíz de una unidad.';
+    const blockedFirst = new Set([
+      'windows',
+      'program files',
+      'program files (x86)',
+      'programdata',
+      'system volume information',
+      '$recycle.bin',
+    ]);
+    if (blockedFirst.has(parts[0])) {
+      return `Directorio protegido del sistema: ${parts[0]}.`;
+    }
+    if (parts[0] === 'users' && parts.length <= 2) {
+      return 'No se permite la raíz del perfil de usuario.';
+    }
+  }
+  return null;
+}
+
+function recalculateMockStorage(
+  storage: StorageScanState,
+  settings: RuntimeSettings
+): StorageScanState {
+  const thresholdGb = Math.max(1, Number(settings.lowDiskThresholdGb ?? 20));
+  const inactiveDays = Math.max(1, Number(settings.devInactiveDays ?? 30));
+  const byTier: Record<StorageTier, number> = {
+    media_caches: 0,
+    safe_temps: 0,
+    dev_artifacts: 0,
+  };
+
+  for (const target of storage.targets) {
+    if (target.enabled && !target.lockedReason) {
+      byTier[target.tier] += target.bytes;
+    }
+  }
+
+  const totalBytes = byTier.media_caches + byTier.safe_temps + byTier.dev_artifacts;
+  const lowDiskAlert = storage.disk.totalGb > 0 && storage.disk.freeGb < thresholdGb;
+  const jellyfinEnabled = Boolean(settings.jellyfinEnabled);
+
+  return {
+    ...storage,
+    disk: {
+      ...storage.disk,
+      thresholdGb,
+    },
+    lowDiskAlert,
+    reclaimableBytes: totalBytes,
+    reclaimableMb: Number((totalBytes / (1024 * 1024)).toFixed(1)),
+    reclaimableGb: Number((totalBytes / (1024 * 1024 * 1024)).toFixed(2)),
+    reclaimableMbByCategory: {
+      media_caches: Number((byTier.media_caches / (1024 * 1024)).toFixed(1)),
+      safe_temps: Number((byTier.safe_temps / (1024 * 1024)).toFixed(1)),
+      dev_artifacts: Number((byTier.dev_artifacts / (1024 * 1024)).toFixed(1)),
+    },
+    devInactiveDays: inactiveDays,
+    jellyfin: {
+      ...storage.jellyfin,
+      enabled: jellyfinEnabled,
+      online: jellyfinEnabled ? storage.jellyfin.online : false,
+    },
+    scannedAt: nowDateTimeLabel(),
+  };
+}
 
 function nowTimeLabel(): string {
   const now = new Date();
@@ -110,6 +201,10 @@ export class MockDataAdapter implements INodeDeckAdapter {
     this.state.settings = next;
     this.state.hideCareerBar = next.hideCareerBar;
     this.state.agents.monitoredPaths = [...next.scanRoots];
+    if (this.state.storage) {
+      this.state.storage = recalculateMockStorage(this.state.storage, next);
+      this.state.lowDiskAlert = this.state.storage.lowDiskAlert;
+    }
     return deepClone(next);
   }
 
@@ -144,6 +239,7 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
     return [
       mk('mcpDirectory', 'Carpeta MCP', cfg.mcpDirectory),
+      mk('scriptsDir', 'Carpeta Scripts', cfg.scriptsDir ?? '', true),
       mk('mcpSwitchScript', 'Script MCP Switch', cfg.mcpSwitchScript, true),
       mk('mcpClientConfigPath', 'Config JSON cliente', cfg.mcpClientConfigPath, true),
       mk('transcriptPath', 'Logs JSONL', cfg.transcriptPath, true),
@@ -257,6 +353,24 @@ export class MockDataAdapter implements INodeDeckAdapter {
     }
 
     return deepClone(target);
+  }
+
+  async stopDetectedService(pid: number): Promise<StopDetectedServiceResult> {
+    const current = this.state.detectedServices ?? [];
+    const target = current.find((item) => item.pid === pid);
+    if (!target) {
+      return {
+        ok: false,
+        message: `Proceso PID ${pid} no encontrado.`,
+        detectedServices: deepClone(current),
+      };
+    }
+    this.state.detectedServices = current.filter((item) => item.pid !== pid);
+    return {
+      ok: true,
+      message: `${target.name} (:${target.port}) detenido.`,
+      detectedServices: deepClone(this.state.detectedServices),
+    };
   }
 
   async getServiceLogs(
@@ -410,6 +524,15 @@ export class MockDataAdapter implements INodeDeckAdapter {
     return deepClone(this.state.agents);
   }
 
+  async setAgentsLockOverride(
+    overrideCount: number | null
+  ): Promise<AgentOrchestrationState> {
+    if (overrideCount === null) {
+      return this.setSimulatedActiveAgents(1);
+    }
+    return this.setSimulatedActiveAgents(overrideCount);
+  }
+
   async runProjectAction(
     projectId: string,
     action: ProjectActionType
@@ -431,6 +554,78 @@ export class MockDataAdapter implements INodeDeckAdapter {
     }
 
     return { ok: true, message: labels[action] };
+  }
+
+  async getProjectContext(projectId: string): Promise<ProjectContextResponse> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) {
+      throw new Error('Proyecto no encontrado.');
+    }
+    const markdown = [
+      `# Proyecto: ${project.name}`,
+      `- Ruta: \`${project.fullPath}\``,
+      `- Rama Git: \`${project.gitBranch}\``,
+      '',
+      '## Estructura (2 niveles)',
+      '```text',
+      'src/',
+      '  App.tsx',
+      '  main.tsx',
+      'package.json',
+      '```',
+      '',
+      '## Git status',
+      project.dirtyFiles > 0
+        ? `\`\`\`text\n M src/App.tsx (${project.dirtyFiles} cambios locales)\n\`\`\``
+        : '_Limpio._',
+      '',
+      '## Scripts',
+      '- `npm run dev`: `vite`',
+      '- `npm run build`: `vite build`',
+    ].join('\n');
+
+    return {
+      ok: true,
+      projectId: project.id,
+      projectName: project.name,
+      markdown,
+      charCount: markdown.length,
+    };
+  }
+
+  async createProjectCheckpoint(projectId: string): Promise<GitCheckpointResponse> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project) {
+      return {
+        ok: false,
+        created: false,
+        label: null,
+        message: 'Proyecto no encontrado.',
+      };
+    }
+    if (project.dirtyFiles === 0) {
+      return {
+        ok: true,
+        created: false,
+        label: null,
+        message: 'Sin cambios pendientes.',
+      };
+    }
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const label = `nodedeck-checkpoint-${stamp}`;
+    return {
+      ok: true,
+      created: true,
+      label,
+      message: `Checkpoint ${label} guardado.`,
+    };
+  }
+
+  async triggerSelfUpdate(): Promise<ActionResult> {
+    return {
+      ok: true,
+      message: 'Actualización simulada (ejecuta update.ps1 en escritorio local).',
+    };
   }
 
   triggerAgentSimulation(
@@ -629,12 +824,16 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
   async batchTriageInbox(): Promise<{ updatedIdeas: IdeaNote[]; movedCount: number }> {
     let movedCount = 0;
+    const projectSlugs = this.state.projects.map((p) => normalizeTagSlug(p.name));
     this.state.ideas = this.state.ideas.map((note) => {
       if (note.targetFile !== 'inbox.md') {
         return note;
       }
+      const classified = classifyInboxForBatchTriage(note.rawText, projectSlugs);
+      if (!classified.matched) {
+        return note;
+      }
       movedCount += 1;
-      const classified = classifyInboxForBatchTriage(note.rawText);
       return {
         ...note,
         targetFile: classified.targetFile,
@@ -755,6 +954,220 @@ export class MockDataAdapter implements INodeDeckAdapter {
       tracks: deepClone(this.state.careerTracks),
       activeId: this.state.activeCareerTrackId,
     };
+  }
+
+  private ensureStorage(): StorageScanState {
+    if (!this.state.storage) {
+      const seed = createInitialMockSnapshot();
+      this.state.storage = seed.storage!;
+    }
+    return this.state.storage;
+  }
+
+  async scanStorage(): Promise<StorageScanState> {
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    const next = recalculateMockStorage(this.ensureStorage(), settings);
+    this.state.storage = next;
+    this.state.lowDiskAlert = next.lowDiskAlert;
+    return deepClone(next);
+  }
+
+  async cleanStorage(payload: StorageCleanPayload): Promise<StorageCleanResponse> {
+    const storage = this.ensureStorage();
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    const categories: StorageTier[] =
+      payload.categories && payload.categories.length > 0
+        ? payload.categories
+        : ['media_caches', 'safe_temps'];
+
+    const selectedTargets = payload.targetIds
+      ? storage.targets.filter((t) => payload.targetIds?.includes(t.id))
+      : storage.targets.filter((t) => categories.includes(t.tier) && t.enabled);
+
+    const includesDev =
+      categories.includes('dev_artifacts') ||
+      selectedTargets.some((t) => t.tier === 'dev_artifacts');
+
+    if (includesDev && !payload.confirmDevArtifacts) {
+      throw new Error(
+        'Limpiar dev_artifacts requiere confirmación explícita (Nivel 2).'
+      );
+    }
+
+    let freedBytes = 0;
+    let deletedCount = 0;
+    let skippedCount = 0;
+    const results: StorageCleanTargetResult[] = [];
+    const cleanedIds = new Set<string>();
+
+    for (const target of selectedTargets) {
+      if (target.id === 'jellyfin-native-tasks') {
+        continue;
+      }
+      if (target.lockedReason) {
+        skippedCount += 1;
+        results.push({
+          id: target.id,
+          label: target.label,
+          tier: target.tier,
+          freedBytes: 0,
+          deletedCount: 0,
+          skippedCount: 1,
+          skipped: target.lockedReason,
+          detail: 'En uso',
+        });
+        continue;
+      }
+      freedBytes += target.bytes;
+      deletedCount += Math.max(1, target.fileCount);
+      cleanedIds.add(target.id);
+      results.push({
+        id: target.id,
+        label: target.label,
+        tier: target.tier,
+        freedBytes: target.bytes,
+        deletedCount: target.fileCount,
+        skippedCount: 0,
+        skipped: null,
+        detail: null,
+      });
+    }
+
+    let jellyfinResult: StorageCleanResponse['jellyfin'] = null;
+    const wantsJellyfin =
+      payload.includeJellyfin !== false &&
+      storage.jellyfin.enabled &&
+      (payload.targetIds
+        ? payload.targetIds.includes('jellyfin-native-tasks')
+        : categories.includes('media_caches'));
+
+    if (wantsJellyfin) {
+      if (storage.jellyfin.activeTranscodes > 0) {
+        skippedCount += 1;
+        jellyfinResult = {
+          ok: false,
+          skipped: 'active_transcodes',
+          detail: 'Transcode activo en Jellyfin.',
+          activeTranscodes: storage.jellyfin.activeTranscodes,
+        };
+      } else if (storage.jellyfin.online) {
+        jellyfinResult = {
+          ok: true,
+          triggeredTasks: ['Clean Transcode Directory', 'Clean Cache Directory'],
+          skipped: null,
+          activeTranscodes: 0,
+        };
+      }
+    }
+
+    const freedGb = freedBytes / (1024 * 1024 * 1024);
+    const nextFreeGb = Number(
+      Math.min(storage.disk.totalGb, storage.disk.freeGb + freedGb).toFixed(2)
+    );
+    const nextUsedGb = Number(
+      Math.max(0, storage.disk.totalGb - nextFreeGb).toFixed(2)
+    );
+    const nextUsedPercent =
+      storage.disk.totalGb > 0
+        ? Number(((nextUsedGb / storage.disk.totalGb) * 100).toFixed(1))
+        : 0;
+
+    storage.disk = {
+      ...storage.disk,
+      freeGb: nextFreeGb,
+      usedGb: nextUsedGb,
+      usedPercent: nextUsedPercent,
+    };
+    storage.targets = storage.targets.map((t) =>
+      cleanedIds.has(t.id) ? { ...t, bytes: 0, sizeMb: 0, fileCount: 0 } : t
+    );
+
+    const updatedStorage = recalculateMockStorage(storage, settings);
+    this.state.storage = updatedStorage;
+    this.state.lowDiskAlert = updatedStorage.lowDiskAlert;
+
+    return {
+      ok: true,
+      freedBytes,
+      freedMb: Number((freedBytes / (1024 * 1024)).toFixed(1)),
+      deletedCount,
+      skippedCount,
+      results,
+      jellyfin: jellyfinResult,
+      storage: deepClone(updatedStorage),
+    };
+  }
+
+  async addStorageTarget(
+    label: string,
+    path: string,
+    tier: StorageTier
+  ): Promise<StorageScanState> {
+    const cleanLabel = label.trim();
+    const cleanPath = path.trim();
+    if (!cleanLabel) throw new Error('El nombre de la carpeta es obligatorio.');
+    const danger = isDangerousStoragePathClient(cleanPath);
+    if (danger) throw new Error(danger);
+
+    const storage = this.ensureStorage();
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    if (
+      storage.targets.some(
+        (t) => t.path.toLowerCase() === cleanPath.toLowerCase()
+      )
+    ) {
+      throw new Error('Esta carpeta ya está registrada.');
+    }
+
+    const newItem: StorageTargetItem = {
+      id: `custom-${Date.now().toString(36)}`,
+      label: cleanLabel.slice(0, 80),
+      path: cleanPath,
+      tier,
+      level: tier === 'dev_artifacts' ? 2 : 1,
+      exists: true,
+      enabled: true,
+      custom: true,
+      bytes: 188_743_680,
+      sizeMb: 180.0,
+      fileCount: 42,
+      appLock: null,
+      lockedReason: null,
+    };
+    storage.targets = [...storage.targets, newItem];
+    const updated = recalculateMockStorage(storage, settings);
+    this.state.storage = updated;
+    this.state.lowDiskAlert = updated.lowDiskAlert;
+    return deepClone(updated);
+  }
+
+  async toggleStorageTarget(
+    targetId: string,
+    enabled?: boolean
+  ): Promise<StorageScanState> {
+    const storage = this.ensureStorage();
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    storage.targets = storage.targets.map((t) =>
+      t.id === targetId
+        ? { ...t, enabled: enabled === undefined ? !t.enabled : enabled }
+        : t
+    );
+    const updated = recalculateMockStorage(storage, settings);
+    this.state.storage = updated;
+    this.state.lowDiskAlert = updated.lowDiskAlert;
+    return deepClone(updated);
+  }
+
+  async deleteStorageTarget(targetId: string): Promise<StorageScanState> {
+    const storage = this.ensureStorage();
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    storage.targets = storage.targets.filter(
+      (t) => !(t.id === targetId && t.custom)
+    );
+    const updated = recalculateMockStorage(storage, settings);
+    this.state.storage = updated;
+    this.state.lowDiskAlert = updated.lowDiskAlert;
+    return deepClone(updated);
   }
 }
 
@@ -974,6 +1387,13 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     );
   }
 
+  async stopDetectedService(pid: number): Promise<StopDetectedServiceResult> {
+    return this.requestJson<StopDetectedServiceResult>(
+      `/api/services/detected/${encodeURIComponent(String(pid))}/stop`,
+      { method: 'POST' }
+    );
+  }
+
   async getServiceLogs(
     serviceId: string,
     lines = 80
@@ -1051,7 +1471,16 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
   }
 
   async setSimulatedActiveAgents(count: number): Promise<AgentOrchestrationState> {
-    return this.fallback.setSimulatedActiveAgents(count);
+    return this.setAgentsLockOverride(count);
+  }
+
+  async setAgentsLockOverride(
+    overrideCount: number | null
+  ): Promise<AgentOrchestrationState> {
+    return this.requestJson<AgentOrchestrationState>('/api/agents/lock-override', {
+      method: 'POST',
+      body: JSON.stringify({ overrideCount }),
+    });
   }
 
   async runProjectAction(
@@ -1065,6 +1494,25 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
         body: JSON.stringify({ action }),
       }
     );
+  }
+
+  async getProjectContext(projectId: string): Promise<ProjectContextResponse> {
+    return this.requestJson<ProjectContextResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/context`
+    );
+  }
+
+  async createProjectCheckpoint(projectId: string): Promise<GitCheckpointResponse> {
+    return this.requestJson<GitCheckpointResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/checkpoint`,
+      { method: 'POST' }
+    );
+  }
+
+  async triggerSelfUpdate(): Promise<ActionResult> {
+    return this.requestJson<ActionResult>('/api/system/update', {
+      method: 'POST',
+    });
   }
 
   triggerAgentSimulation(
@@ -1164,6 +1612,48 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
   ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
     return this.requestJson<{ tracks: CareerTrack[]; activeId: string }>(
       `/api/career/tracks/${encodeURIComponent(trackId)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  async scanStorage(): Promise<StorageScanState> {
+    return this.requestJson<StorageScanState>('/api/storage/scan');
+  }
+
+  async cleanStorage(payload: StorageCleanPayload): Promise<StorageCleanResponse> {
+    return this.requestJson<StorageCleanResponse>('/api/storage/clean', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async addStorageTarget(
+    label: string,
+    path: string,
+    tier: StorageTier
+  ): Promise<StorageScanState> {
+    return this.requestJson<StorageScanState>('/api/storage/targets', {
+      method: 'POST',
+      body: JSON.stringify({ label, path, tier }),
+    });
+  }
+
+  async toggleStorageTarget(
+    targetId: string,
+    enabled?: boolean
+  ): Promise<StorageScanState> {
+    return this.requestJson<StorageScanState>(
+      `/api/storage/targets/${encodeURIComponent(targetId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      }
+    );
+  }
+
+  async deleteStorageTarget(targetId: string): Promise<StorageScanState> {
+    return this.requestJson<StorageScanState>(
+      `/api/storage/targets/${encodeURIComponent(targetId)}`,
       { method: 'DELETE' }
     );
   }

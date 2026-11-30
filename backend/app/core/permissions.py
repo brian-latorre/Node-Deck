@@ -66,6 +66,9 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "get_settings": PermissionLevel.READ_ONLY,
     "validate_settings_paths": PermissionLevel.READ_ONLY,
     "rescan_mcp": PermissionLevel.READ_ONLY,
+    "get_project_context": PermissionLevel.READ_ONLY,
+    "list_detected_services": PermissionLevel.READ_ONLY,
+    "scan_storage": PermissionLevel.READ_ONLY,
     # Level 1: Autonomous Reversible
     "start_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "stop_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
@@ -80,14 +83,22 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "update_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "delete_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "run_project_action": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "create_git_checkpoint": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "set_agents_lock_override": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "create_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "update_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "delete_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "clean_storage": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "add_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "toggle_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "delete_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     # Level 2: Explicit UI Approval Required when actor == "agent"
     "restart_ai_client": PermissionLevel.EXPLICIT_APPROVAL,
     "update_mcp_config": PermissionLevel.EXPLICIT_APPROVAL,
     "update_settings": PermissionLevel.EXPLICIT_APPROVAL,
     "delete_service": PermissionLevel.EXPLICIT_APPROVAL,
+    "stop_detected_service": PermissionLevel.EXPLICIT_APPROVAL,
+    "trigger_self_update": PermissionLevel.EXPLICIT_APPROVAL,
     "arm_shutdown_guard": PermissionLevel.EXPLICIT_APPROVAL,
 }
 
@@ -104,6 +115,19 @@ class PermissionGuard:
         self, action: str, params: dict[str, Any]
     ) -> tuple[PermissionLevel, Optional[str]]:
         base_level = ACTION_LEVELS.get(action, PermissionLevel.EXPLICIT_APPROVAL)
+
+        # Escalate storage cleanup to Level 2 whenever Tier 3 (dev_artifacts) is requested.
+        if action == "clean_storage":
+            cats = params.get("categories") or []
+            target_ids = params.get("target_ids") or []
+            if (isinstance(cats, list) and "dev_artifacts" in cats) or (
+                isinstance(target_ids, list)
+                and any(str(tid).startswith("devart-") for tid in target_ids)
+            ):
+                return (
+                    PermissionLevel.EXPLICIT_APPROVAL,
+                    "limpieza de dev_artifacts (Nivel 2)",
+                )
 
         # Escalate to Level 2 if any command targets a cwd outside configured SCAN_ROOTS.
         cwd = params.get("cwd")
@@ -141,8 +165,13 @@ class PermissionGuard:
         expires = now + timedelta(seconds=timeout)
         approval_id = f"apr-{uuid.uuid4().hex[:10]}"
 
+        sensitive_keys = {"jellyfinapikey", "api_key", "apikey", "token", "secret", "password"}
         safe_preview = {
-            k: (str(v)[:120] if not isinstance(v, (int, float, bool)) else v)
+            k: (
+                "***"
+                if k.lower() in sensitive_keys
+                else (str(v)[:120] if not isinstance(v, (int, float, bool)) else v)
+            )
             for k, v in params.items()
         }
 

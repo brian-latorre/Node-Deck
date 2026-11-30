@@ -46,16 +46,29 @@ test('routeIdeaLocally supports multiple dynamic hashtags and discovered project
   assert.equal(projectSlugMatch.targetFile, 'nodedeck-engine.md');
 });
 
-test('routeIdeaLocally routes keywords deterministically and falls back to inbox.md', () => {
-  const keywordWeb = routeIdeaLocally('Migrar hooks en React para el panel');
-  assert.equal(keywordWeb.targetFile, 'web.md');
+test('routeIdeaLocally routes strict whole-word projects and keeps unmatched notes cleanly in inbox.md', () => {
+  const unmatched = routeIdeaLocally('Probar Jellyfin con Stremio y Nuvio');
+  assert.equal(unmatched.targetFile, 'inbox.md');
+  assert.deepEqual(unmatched.tags, ['inbox']);
+  assert.ok(!unmatched.tags.includes('lote'));
+  assert.ok(!unmatched.tags.includes('web'));
+  assert.equal(unmatched.matchedRule, 'Sin coincidencia (inbox)');
 
-  const keywordCareer = routeIdeaLocally('Preparar entrevista de algoritmos');
-  assert.equal(keywordCareer.targetFile, 'career.md');
+  const exactProject = routeIdeaLocally(
+    'Probar Jellyfin con Stremio y Nuvio',
+    ['jellyfin-media', 'stremio']
+  );
+  assert.equal(exactProject.targetFile, 'stremio.md');
+  assert.deepEqual(exactProject.tags, ['stremio']);
 
-  const fallback = routeIdeaLocally('Comprar adaptador USB para el escritorio');
-  assert.equal(fallback.targetFile, 'inbox.md');
-  assert.equal(fallback.matchedRule, 'Sin coincidencia (inbox)');
+  const explicitTag = routeIdeaLocally('#media Probar Jellyfin con Stremio');
+  assert.equal(explicitTag.targetFile, 'media.md');
+  assert.deepEqual(explicitTag.tags, ['media']);
+  assert.equal(explicitTag.cleanText, 'Probar Jellyfin con Stremio');
+
+  const forbidden = routeIdeaLocally('#lote #batch nota sin categoria');
+  assert.equal(forbidden.targetFile, 'inbox.md');
+  assert.deepEqual(forbidden.tags, ['inbox']);
 });
 
 test('buildDynamicIdeaFilterTags merges note tags and discovered project slugs without static limits', async () => {
@@ -139,12 +152,13 @@ test('filterProjects filters by environment, stack, and search query', async () 
   assert.equal(formatTokenCompact(1250000), '1.25M');
 });
 
-test('MockDataAdapter enforces safe client restart lock, batch triage, logs, and undo', async () => {
+test('MockDataAdapter enforces safe client restart lock, strict batch triage, logs, and undo', async () => {
   const adapter = new MockDataAdapter();
+  // Lock override allows unlocking cleanly without fake idle-host deadlock
   const locked = await adapter.safeRestartClient();
   assert.equal(locked.ok, false);
 
-  await adapter.setSimulatedActiveAgents(0);
+  await adapter.setAgentsLockOverride(0);
   const unlocked = await adapter.safeRestartClient();
   assert.equal(unlocked.ok, true);
 
@@ -163,12 +177,16 @@ test('MockDataAdapter enforces safe client restart lock, batch triage, logs, and
   const afterUndo = await adapter.getInitialSnapshot();
   assert.ok(!afterUndo.ideas.some((n) => n.id === created.id));
 
+  // Unmatched inbox notes must NEVER receive hallucinated #lote or #web tags during triage
+  await adapter.addIdea('Probar Jellyfin con Stremio y Nuvio', 'text');
   const triaged = await adapter.batchTriageInbox();
-  assert.equal(triaged.movedCount, 2);
-  assert.equal(
-    triaged.updatedIdeas.filter((n) => n.targetFile === 'inbox.md').length,
-    0
+  const jellyfinNote = triaged.updatedIdeas.find((n) =>
+    n.cleanText.includes('Probar Jellyfin con Stremio y Nuvio')
   );
+  assert.ok(jellyfinNote);
+  assert.equal(jellyfinNote.targetFile, 'inbox.md');
+  assert.deepEqual(jellyfinNote.tags, ['inbox']);
+  assert.ok(triaged.updatedIdeas.every((n) => !n.tags.includes('lote') && !n.tags.includes('lote-ia')));
 });
 
 test('Phase 4.5: Ideas context export, settings, MCP profiles, and flexible Career CRUD', async () => {
@@ -185,11 +203,16 @@ test('Phase 4.5: Ideas context export, settings, MCP profiles, and flexible Care
 
   const updatedSettings = await adapter.updateSettings({
     mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+    scriptsDir: 'C:\\Dev\\Tools\\Scripts',
+    theme: 'obsidian-graphite',
     hideCareerBar: true,
   });
   assert.equal(updatedSettings.hideCareerBar, true);
+  assert.equal(updatedSettings.scriptsDir, 'C:\\Dev\\Tools\\Scripts');
+  assert.equal(updatedSettings.theme, 'obsidian-graphite');
   const validation = await adapter.validateSettingsPaths(updatedSettings);
   assert.ok(validation.some((item) => item.key === 'mcpDirectory' && item.status === 'ok'));
+  assert.ok(validation.some((item) => item.key === 'scriptsDir' && item.status === 'ok'));
 
   const profiles = await adapter.createMcpProfile('Blender 3D', 'Escenas', ['filesystem']);
   const createdProfile = profiles.find((p) => p.label === 'Blender 3D');
@@ -216,3 +239,101 @@ test('Phase 4.5: Ideas context export, settings, MCP profiles, and flexible Care
   }
   assert.equal(remaining.length, 0);
 });
+
+test('Phase 5: 5-theme registry, strict classifyInboxForBatchTriage, live detected services, context export, and git checkpoint', async () => {
+  const { THEMES, DEFAULT_THEME_ID, isValidThemeId } = await import('../services/theme');
+  const { classifyInboxForBatchTriage } = await import('./ideaRouter');
+
+  assert.equal(THEMES.length, 5);
+  assert.equal(DEFAULT_THEME_ID, 'plum-rose');
+  assert.equal(isValidThemeId('plum-rose'), true);
+  assert.equal(isValidThemeId('obsidian-graphite'), true);
+  assert.equal(isValidThemeId('midnight-indigo'), true);
+  assert.equal(isValidThemeId('alabaster-plum'), true);
+  assert.equal(isValidThemeId('paper-minimal'), true);
+  assert.equal(isValidThemeId('neon-slop'), false);
+
+  const unmatchedTriage = classifyInboxForBatchTriage('Probar Jellyfin con Stremio y Nuvio', [
+    'nodedeck-engine',
+  ]);
+  assert.equal(unmatchedTriage.matched, false);
+  assert.equal(unmatchedTriage.targetFile, 'inbox.md');
+  assert.deepEqual(unmatchedTriage.tags, ['inbox']);
+
+  const adapter = new MockDataAdapter();
+  const snap = await adapter.getInitialSnapshot();
+  const initialDetected = snap.detectedServices ?? [];
+  assert.ok(initialDetected.length >= 2);
+  assert.ok(initialDetected.some((s) => s.port === 5173));
+
+  const targetPid = initialDetected[0].pid;
+  const stopRes = await adapter.stopDetectedService(targetPid);
+  assert.equal(stopRes.ok, true);
+  assert.ok(!(stopRes.detectedServices ?? []).some((s) => s.pid === targetPid));
+
+  const dirtyProject = snap.projects.find((p) => p.dirtyFiles > 0);
+  assert.ok(dirtyProject);
+  const ctxRes = await adapter.getProjectContext(dirtyProject.id);
+  assert.equal(ctxRes.ok, true);
+  assert.match(ctxRes.markdown, /# Proyecto:/);
+  assert.match(ctxRes.markdown, /## Estructura \(2 niveles\)/);
+
+  const checkpointRes = await adapter.createProjectCheckpoint(dirtyProject.id);
+  assert.equal(checkpointRes.ok, true);
+  assert.equal(checkpointRes.created, true);
+  assert.match(checkpointRes.label ?? '', /^nodedeck-checkpoint-/);
+
+  const updateRes = await adapter.triggerSelfUpdate();
+  assert.equal(updateRes.ok, true);
+});
+
+test('Storage & Media Guard: dry-run scan, safe clean clears lowDiskAlert, Level 2 guard, and custom target safety', async () => {
+  const adapter = new MockDataAdapter();
+  const initial = await adapter.scanStorage();
+
+  assert.equal(initial.lowDiskAlert, true);
+  assert.ok(initial.reclaimableMb > 3000);
+  assert.equal(initial.jellyfin.online, true);
+  assert.equal(initial.jellyfin.activeStreams, 0);
+
+  // Level 2 guard must reject dev_artifacts without confirmDevArtifacts=true
+  await assert.rejects(
+    () =>
+      adapter.cleanStorage({
+        categories: ['dev_artifacts'],
+        confirmDevArtifacts: false,
+      }),
+    /Nivel 2/
+  );
+
+  // Dangerous paths must be rejected when adding custom cache targets
+  await assert.rejects(
+    () => adapter.addStorageTarget('Sistema', 'C:\\Windows', 'safe_temps'),
+    /protegido/i
+  );
+
+  // Safe custom folder add + delete works cleanly
+  const withCustom = await adapter.addStorageTarget(
+    'Shader Cache',
+    'C:\\Users\\Dev\\AppData\\Local\\Shaders\\Cache',
+    'safe_temps'
+  );
+  const createdCustom = withCustom.targets.find((t) => t.custom && t.label === 'Shader Cache');
+  assert.ok(createdCustom);
+  const afterDel = await adapter.deleteStorageTarget(createdCustom.id);
+  assert.ok(!afterDel.targets.some((t) => t.id === createdCustom.id));
+
+  // Level 1 safe clean frees Tier 1 + Tier 2 and clears lowDiskAlert above 20 GB threshold
+  const cleanRes = await adapter.cleanStorage({
+    categories: ['media_caches', 'safe_temps'],
+    confirmDevArtifacts: false,
+    includeJellyfin: true,
+  });
+  assert.equal(cleanRes.ok, true);
+  assert.ok(cleanRes.freedMb >= 3000);
+  assert.equal(cleanRes.storage.lowDiskAlert, false);
+  assert.ok(cleanRes.storage.disk.freeGb >= 20);
+  assert.equal(cleanRes.jellyfin?.ok, true);
+});
+
+

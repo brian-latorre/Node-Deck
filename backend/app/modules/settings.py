@@ -16,6 +16,15 @@ DEFAULT_MCP_DIR = r"C:\Dev\Tools\mcps"
 ALT_MCP_DIR = r"C:\Dev\Tools\msps"
 DEFAULT_SCRIPTS_DIR = r"C:\Dev\Tools\Scripts"
 
+VALID_THEMES = (
+    "plum-rose",
+    "obsidian-graphite",
+    "midnight-indigo",
+    "alabaster-plum",
+    "paper-minimal",
+)
+DEFAULT_THEME = "plum-rose"
+
 
 def detect_default_mcp_dir() -> str:
     """Prefers C:\\Dev\\Tools\\mcps, falling back to C:\\Dev\\Tools\\msps if that exists."""
@@ -83,6 +92,7 @@ class RuntimeSettingsManager:
             "mcpClientConfigPath": str(
                 self.settings.mcp_client_config_path or detect_default_client_config_path()
             ),
+            "scriptsDir": str(self.settings.scripts_dir or DEFAULT_SCRIPTS_DIR),
             "transcriptPath": (
                 str(self.settings.transcript_path)
                 if self.settings.transcript_path is not None
@@ -95,6 +105,12 @@ class RuntimeSettingsManager:
                 else ""
             ),
             "hideCareerBar": False,
+            "theme": DEFAULT_THEME,
+            "jellyfinUrl": "http://127.0.0.1:8096",
+            "jellyfinApiKey": "",
+            "jellyfinEnabled": False,
+            "lowDiskThresholdGb": 20,
+            "devInactiveDays": 30,
         }
 
     async def initialize(self) -> None:
@@ -110,6 +126,8 @@ class RuntimeSettingsManager:
                     for key in merged:
                         if key in saved and saved[key] is not None:
                             merged[key] = saved[key]
+                    if str(merged.get("theme")) not in VALID_THEMES:
+                        merged["theme"] = DEFAULT_THEME
                     self._state = merged
             except json.JSONDecodeError:
                 pass
@@ -125,6 +143,9 @@ class RuntimeSettingsManager:
         client_cfg = str(self._state.get("mcpClientConfigPath") or "").strip()
         self.settings.mcp_client_config_path = Path(client_cfg) if client_cfg else None
 
+        scripts_dir = str(self._state.get("scriptsDir") or "").strip()
+        self.settings.scripts_dir = Path(scripts_dir) if scripts_dir else None
+
         transcript = str(self._state.get("transcriptPath") or "").strip()
         self.settings.transcript_path = Path(transcript) if transcript else None
 
@@ -138,14 +159,24 @@ class RuntimeSettingsManager:
                 self.settings.scan_roots = cleaned_roots
 
     def get_settings(self) -> dict[str, Any]:
+        theme = str(self._state.get("theme", DEFAULT_THEME))
+        if theme not in VALID_THEMES:
+            theme = DEFAULT_THEME
         return {
             "mcpDirectory": str(self._state.get("mcpDirectory", "")),
             "mcpSwitchScript": str(self._state.get("mcpSwitchScript", "")),
             "mcpClientConfigPath": str(self._state.get("mcpClientConfigPath", "")),
+            "scriptsDir": str(self._state.get("scriptsDir", DEFAULT_SCRIPTS_DIR)),
             "transcriptPath": str(self._state.get("transcriptPath", "")),
             "scanRoots": list(self._state.get("scanRoots", [])),
             "obsidianDailyDir": str(self._state.get("obsidianDailyDir", "")),
             "hideCareerBar": bool(self._state.get("hideCareerBar", False)),
+            "theme": theme,
+            "jellyfinUrl": str(self._state.get("jellyfinUrl", "http://127.0.0.1:8096")),
+            "jellyfinApiKey": str(self._state.get("jellyfinApiKey", "")),
+            "jellyfinEnabled": bool(self._state.get("jellyfinEnabled", False)),
+            "lowDiskThresholdGb": int(self._state.get("lowDiskThresholdGb", 20)),
+            "devInactiveDays": int(self._state.get("devInactiveDays", 30)),
         }
 
     async def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -155,11 +186,35 @@ class RuntimeSettingsManager:
             "mcpDirectory",
             "mcpSwitchScript",
             "mcpClientConfigPath",
+            "scriptsDir",
             "transcriptPath",
             "obsidianDailyDir",
+            "jellyfinApiKey",
         ):
             if str_key in patch and patch[str_key] is not None:
                 next_state[str_key] = str(patch[str_key]).strip()
+
+        if "jellyfinUrl" in patch and patch["jellyfinUrl"] is not None:
+            raw_jf = str(patch["jellyfinUrl"]).strip()
+            if raw_jf:
+                from app.modules.jellyfin import validate_jellyfin_url
+
+                next_state["jellyfinUrl"] = validate_jellyfin_url(raw_jf)
+            else:
+                next_state["jellyfinUrl"] = ""
+
+        if "jellyfinEnabled" in patch and patch["jellyfinEnabled"] is not None:
+            next_state["jellyfinEnabled"] = bool(patch["jellyfinEnabled"])
+
+        if "lowDiskThresholdGb" in patch and patch["lowDiskThresholdGb"] is not None:
+            next_state["lowDiskThresholdGb"] = max(
+                1, min(500, int(patch["lowDiskThresholdGb"]))
+            )
+
+        if "devInactiveDays" in patch and patch["devInactiveDays"] is not None:
+            next_state["devInactiveDays"] = max(
+                1, min(365, int(patch["devInactiveDays"]))
+            )
 
         if "scanRoots" in patch and isinstance(patch["scanRoots"], list):
             next_state["scanRoots"] = [
@@ -168,6 +223,11 @@ class RuntimeSettingsManager:
 
         if "hideCareerBar" in patch and patch["hideCareerBar"] is not None:
             next_state["hideCareerBar"] = bool(patch["hideCareerBar"])
+
+        if "theme" in patch and patch["theme"] is not None:
+            candidate_theme = str(patch["theme"]).strip()
+            if candidate_theme in VALID_THEMES:
+                next_state["theme"] = candidate_theme
 
         self._state = next_state
         self._apply_to_config()
@@ -263,6 +323,13 @@ class RuntimeSettingsManager:
                     )
 
         _check_entry("mcpDirectory", "Carpeta MCP", str(cfg.get("mcpDirectory", "")), "dir")
+        _check_entry(
+            "scriptsDir",
+            "Carpeta Scripts",
+            str(cfg.get("scriptsDir", "")),
+            "dir",
+            optional=True,
+        )
         _check_entry(
             "mcpSwitchScript",
             "Script MCP Switch",

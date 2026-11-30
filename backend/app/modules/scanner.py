@@ -336,3 +336,271 @@ class ProjectScanner:
             }
 
         raise ValueError(f"Acción de proyecto no soportada: {action}")
+
+    def _resolve_project_dir(self, project_id: str) -> tuple[dict[str, Any], Path]:
+        project = next((p for p in self._projects if p["id"] == project_id), None)
+        if project is None:
+            raise KeyError(f"Proyecto no encontrado: {project_id}")
+
+        target_path = Path(project["fullPath"]).resolve()
+        if not self.settings.is_path_within_scan_roots(target_path):
+            raise PermissionError("La ruta del proyecto está fuera de SCAN_ROOTS.")
+        if not target_path.exists() or not target_path.is_dir():
+            raise FileNotFoundError("La carpeta del proyecto ya no existe.")
+        return project, target_path
+
+    def export_project_context(self, project_id: str) -> dict[str, Any]:
+        """Generates a compact, token-minimal Markdown context snapshot for AI prompts."""
+        project, target_path = self._resolve_project_dir(project_id)
+        branch = str(project.get("gitBranch") or "sin-git")
+        markdown = build_project_context_markdown(
+            target_path,
+            project_name=str(project["name"]),
+            git_branch=branch,
+        )
+        return {
+            "ok": True,
+            "projectId": project["id"],
+            "projectName": project["name"],
+            "markdown": markdown,
+            "charCount": len(markdown),
+        }
+
+    def create_git_checkpoint(self, project_id: str) -> dict[str, Any]:
+        """Creates a non-destructive Git stash checkpoint and immediately reapplies it."""
+        project, target_path = self._resolve_project_dir(project_id)
+        if not (target_path / ".git").exists():
+            return {
+                "ok": False,
+                "created": False,
+                "label": None,
+                "message": "El proyecto no es un repositorio Git.",
+            }
+
+        creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            status_res = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(target_path),
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+                creationflags=creationflags,
+            )
+            if status_res.returncode != 0:
+                return {
+                    "ok": False,
+                    "created": False,
+                    "label": None,
+                    "message": "No se pudo consultar git status.",
+                }
+            dirty_lines = [line for line in status_res.stdout.splitlines() if line.strip()]
+            if not dirty_lines:
+                return {
+                    "ok": True,
+                    "created": False,
+                    "label": None,
+                    "message": "Sin cambios pendientes.",
+                }
+
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            label = f"nodedeck-checkpoint-{timestamp}"
+            push_res = subprocess.run(
+                ["git", "stash", "push", "-u", "-m", label],
+                cwd=str(target_path),
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+                creationflags=creationflags,
+            )
+            if push_res.returncode != 0:
+                err = (push_res.stderr or push_res.stdout or "Error en git stash push").strip()
+                return {
+                    "ok": False,
+                    "created": False,
+                    "label": None,
+                    "message": err[:160],
+                }
+
+            apply_res = subprocess.run(
+                ["git", "stash", "apply", "stash@{0}"],
+                cwd=str(target_path),
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+                creationflags=creationflags,
+            )
+            if apply_res.returncode != 0:
+                err = (apply_res.stderr or apply_res.stdout or "Stash creado, fallo al reaplicar").strip()
+                return {
+                    "ok": False,
+                    "created": True,
+                    "label": label,
+                    "message": f"Guardado ({label}), revisa git stash apply: {err[:110]}",
+                }
+
+            return {
+                "ok": True,
+                "created": True,
+                "label": label,
+                "message": f"Checkpoint {label} guardado.",
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "ok": False,
+                "created": False,
+                "label": None,
+                "message": f"Error Git: {exc}",
+            }
+
+
+def _extract_project_scripts(project_dir: Path) -> list[str]:
+    """Reads npm/python scripts without dumping full manifest files."""
+    scripts: list[str] = []
+
+    pkg_json = project_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            raw_scripts = data.get("scripts")
+            if isinstance(raw_scripts, dict):
+                for name, cmd in list(raw_scripts.items())[:15]:
+                    scripts.append(f"`npm run {name}`: `{str(cmd).strip()[:90]}`")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    pyproject = project_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            import tomllib
+
+            toml_data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="ignore"))
+            proj_scripts = toml_data.get("project", {}).get("scripts")
+            if isinstance(proj_scripts, dict):
+                for name, entry in list(proj_scripts.items())[:10]:
+                    scripts.append(f"`{name}`: `{str(entry).strip()[:90]}`")
+            poetry_scripts = toml_data.get("tool", {}).get("poetry", {}).get("scripts")
+            if isinstance(poetry_scripts, dict):
+                for name, entry in list(poetry_scripts.items())[:10]:
+                    scripts.append(f"`poetry run {name}`: `{str(entry).strip()[:90]}`")
+        except Exception:
+            pass
+
+    return scripts
+
+
+def build_project_context_markdown(
+    project_dir: Path,
+    *,
+    project_name: Optional[str] = None,
+    git_branch: Optional[str] = None,
+    max_git_lines: int = 25,
+    max_tree_entries: int = 60,
+) -> str:
+    """Builds a compact, token-minimal Markdown summary for AI agent prompts."""
+    resolved = project_dir.resolve()
+    name = project_name or resolved.name
+    creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    branch = git_branch
+    git_lines: list[str] = []
+    if (resolved / ".git").exists():
+        try:
+            if not branch or branch == "sin-git":
+                b_res = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=str(resolved),
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                    creationflags=creationflags,
+                )
+                if b_res.returncode == 0 and b_res.stdout.strip():
+                    branch = b_res.stdout.strip()
+            s_res = subprocess.run(
+                ["git", "status", "--short"],
+                cwd=str(resolved),
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                creationflags=creationflags,
+            )
+            if s_res.returncode == 0:
+                git_lines = [line.rstrip() for line in s_res.stdout.splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    tree_lines: list[str] = []
+    count = 0
+    try:
+        top_entries = sorted(
+            resolved.iterdir(),
+            key=lambda p: (not p.is_dir(), p.name.lower()),
+        )
+    except OSError:
+        top_entries = []
+
+    for entry in top_entries:
+        if count >= max_tree_entries:
+            tree_lines.append("... (truncado)")
+            break
+        if entry.name in SKIP_DIRS:
+            continue
+        if entry.is_dir():
+            tree_lines.append(f"{entry.name}/")
+            count += 1
+            try:
+                sub_entries = sorted(
+                    entry.iterdir(),
+                    key=lambda p: (not p.is_dir(), p.name.lower()),
+                )
+            except OSError:
+                sub_entries = []
+            for sub in sub_entries:
+                if count >= max_tree_entries:
+                    tree_lines.append("  ... (truncado)")
+                    break
+                if sub.name in SKIP_DIRS:
+                    continue
+                suffix = "/" if sub.is_dir() else ""
+                tree_lines.append(f"  {sub.name}{suffix}")
+                count += 1
+        else:
+            tree_lines.append(entry.name)
+            count += 1
+
+    scripts = _extract_project_scripts(resolved)
+
+    sections: list[str] = [
+        f"# Proyecto: {name}",
+        f"- Ruta: `{resolved}`",
+        f"- Rama Git: `{branch or 'sin-git'}`",
+        "",
+        "## Estructura (2 niveles)",
+        "```text",
+        *(tree_lines or ["(vacío)"]),
+        "```",
+    ]
+
+    sections.append("")
+    sections.append("## Git status")
+    if git_lines:
+        shown = git_lines[:max_git_lines]
+        if len(git_lines) > max_git_lines:
+            shown.append(f"... (+{len(git_lines) - max_git_lines} más)")
+        sections.extend(["```text", *shown, "```"])
+    else:
+        sections.append("_Limpio / sin repositorio Git._")
+
+    if scripts:
+        sections.append("")
+        sections.append("## Scripts")
+        sections.extend(f"- {item}" for item in scripts)
+
+    return "\n".join(sections).strip() + "\n"
+

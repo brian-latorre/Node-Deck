@@ -31,11 +31,11 @@ export function ToastStack({ toasts, onDismiss, onUndo }: ToastStackProps) {
         {toasts.map((toast) => {
           const borderTone =
             toast.tone === 'success'
-              ? 'border-emerald-500/40'
+              ? 'border-[var(--status-ok-border)]'
               : toast.tone === 'warn'
-                ? 'border-amber-500/45'
+                ? 'border-[var(--status-warn-border)]'
                 : toast.tone === 'error'
-                  ? 'border-rose-500/45'
+                  ? 'border-[var(--status-danger-border)]'
                   : 'border-[var(--nd-border-strong)]';
 
           const showUndo = Boolean(toast.undoable && toast.undoPayload && onUndo);

@@ -38,6 +38,9 @@ MCP_CMDLINE_MARKERS = (
     "/msps/",
 )
 
+# Minimum sustained CPU% for a host process tree to be treated as actively executing an agent
+HOST_ACTIVE_CPU_THRESHOLD = 15.0
+
 IGNORED_DIR_PARTS = {
     ".git",
     "node_modules",
@@ -49,6 +52,139 @@ IGNORED_DIR_PARTS = {
     ".next",
     ".pytest_cache",
 }
+
+IGNORED_FILE_NAMES = {
+    "nodedeck.db",
+    "nodedeck.db-wal",
+    "nodedeck.db-shm",
+    "nodedeck.db-journal",
+    "launcher_debug.log",
+    "desktop.log",
+}
+
+
+def should_ignore_watch_path(path_str: str) -> bool:
+    """Returns True for NodeDeck internal DB/log files and noisy VCS/build directories."""
+    if not path_str:
+        return True
+    normalized = path_str.replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return True
+
+    filename = parts[-1].lower()
+    if filename in IGNORED_FILE_NAMES:
+        return True
+    if filename.endswith((".db-wal", ".db-shm", ".db-journal", ".tmp")):
+        return True
+
+    lower_parts = {p.lower() for p in parts[:-1]}
+    if lower_parts & IGNORED_DIR_PARTS:
+        return True
+    return False
+
+
+def group_detected_processes(raw_processes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Groups Electron/Chromium multi-process host trees (e.g. 12 Antigravity renderer/GPU/utility
+    sub-processes) into 1 single Host Node while keeping distinct MCP server processes intact.
+    """
+    hosts_by_key: dict[str, dict[str, Any]] = {}
+    mcp_nodes: list[dict[str, Any]] = []
+
+    for item in raw_processes:
+        kind = item.get("kind")
+        if kind != "host":
+            mcp_nodes.append(item)
+            continue
+
+        group_key = str(item.get("hostKey") or item.get("name") or "host").lower()
+        existing = hosts_by_key.get(group_key)
+        ram_mb = int(item.get("ramMb", 0))
+        cpu_pct = float(item.get("cpuPercent", 0.0))
+        elapsed = int(item.get("elapsedSeconds", 0))
+        pid = int(item.get("pid", 0))
+        is_helper = bool(item.get("isElectronHelper", False))
+
+        if existing is None:
+            hosts_by_key[group_key] = {
+                "id": f"host-{group_key}",
+                "name": str(item["name"]),
+                "hostKey": group_key,
+                "kind": "host",
+                "model": "HOST",
+                "pid": pid,
+                "ramMb": ram_mb,
+                "cpuPercent": cpu_pct,
+                "elapsedSeconds": elapsed,
+                "subprocessCount": 1,
+                "hasRootProcess": not is_helper,
+                "currentTarget": str(item.get("currentTarget") or item["name"]),
+                "tokens": 0,
+            }
+        else:
+            existing["subprocessCount"] += 1
+            existing["ramMb"] += ram_mb
+            existing["cpuPercent"] = round(existing["cpuPercent"] + cpu_pct, 1)
+            existing["elapsedSeconds"] = max(existing["elapsedSeconds"], elapsed)
+            # Prefer non-helper main process PID/cmdline as representative
+            if not is_helper and not existing["hasRootProcess"]:
+                existing["pid"] = pid
+                existing["currentTarget"] = str(item.get("currentTarget") or existing["currentTarget"])
+                existing["hasRootProcess"] = True
+
+    grouped_hosts: list[dict[str, Any]] = []
+    has_live_mcps = len(mcp_nodes) > 0
+    for host in hosts_by_key.values():
+        count = int(host["subprocessCount"])
+        total_ram = int(host["ramMb"])
+        cpu_total = float(host["cpuPercent"])
+        is_executing = has_live_mcps or cpu_total >= HOST_ACTIVE_CPU_THRESHOLD
+
+        if count > 1:
+            role = f"{count} subprocesos · {total_ram} MB"
+        else:
+            role = f"Host local · {total_ram} MB"
+
+        grouped_hosts.append(
+            {
+                "id": host["id"],
+                "name": host["name"],
+                "role": role,
+                "model": "HOST",
+                "kind": "host",
+                "status": "running" if is_executing else "idle",
+                "progress": 100 if is_executing else 0,
+                "tokens": 0,
+                "pid": host["pid"],
+                "ramMb": total_ram,
+                "cpuPercent": round(cpu_total, 1),
+                "subprocessCount": count,
+                "elapsedSeconds": host["elapsedSeconds"],
+                "currentTarget": host["currentTarget"],
+                "isExecuting": is_executing,
+            }
+        )
+
+    grouped_hosts.sort(key=lambda item: -int(item["ramMb"]))
+    mcp_nodes.sort(key=lambda item: -int(item["ramMb"]))
+    return (grouped_hosts + mcp_nodes)[:12]
+
+
+def compute_active_agents_count(grouped_nodes: list[dict[str, Any]]) -> int:
+    """
+    Counts truly active agents: live MCP server processes PLUS hosts with active execution
+    (CPU burst >= 15%), NEVER an idle IDE/Electron window sitting open.
+    """
+    mcp_count = sum(1 for n in grouped_nodes if n.get("kind") == "mcp")
+    if mcp_count > 0:
+        return mcp_count
+    busy_hosts = sum(
+        1
+        for n in grouped_nodes
+        if n.get("kind") == "host" and float(n.get("cpuPercent", 0.0)) >= HOST_ACTIVE_CPU_THRESHOLD
+    )
+    return busy_hosts
 
 
 class _RecentFilesHandler(FileSystemEventHandler):
@@ -66,11 +202,7 @@ class _RecentFilesHandler(FileSystemEventHandler):
         self._record(str(event.src_path))
 
     def _record(self, path_str: str) -> None:
-        try:
-            parts = set(Path(path_str).parts)
-        except OSError:
-            return
-        if parts & IGNORED_DIR_PARTS:
+        if should_ignore_watch_path(path_str):
             return
 
         p = Path(path_str)
@@ -81,7 +213,6 @@ class _RecentFilesHandler(FileSystemEventHandler):
             "action": "Archivo modificado",
             "filePath": str(p.name if len(path_str) > 70 else path_str),
         }
-        # Deduplicate consecutive identical file edits
         if self._sink and self._sink[0].get("filePath") == entry["filePath"]:
             self._sink[0] = entry
         else:
@@ -89,7 +220,7 @@ class _RecentFilesHandler(FileSystemEventHandler):
 
 
 class AgentsWatcher:
-    """Read-only psutil + watchdog observer for live AI hosts, MCP servers, and recent file edits."""
+    """Read-only psutil + watchdog observer grouping Electron hosts & isolating real MCP/agent execution."""
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings
@@ -172,24 +303,35 @@ class AgentsWatcher:
             }
 
         # 3. Check uvx / npx launching an MCP package
-        if (low_name.startswith("uvx") or low_name.startswith("npx") or "uvx" in low_cmd or "npx" in low_cmd) and "mcp" in low_cmd:
+        if (
+            low_name.startswith("uvx")
+            or low_name.startswith("npx")
+            or "uvx" in low_cmd
+            or "npx" in low_cmd
+        ) and "mcp" in low_cmd:
             return {
                 "kind": "mcp",
                 "label": self._friendly_mcp_label(name, cmdline_list, cwd),
                 "role": "Runner MCP (uvx/npx)",
             }
 
-        # 4. Check AI host processes
+        # 4. Check AI host processes (Electron/Chromium trees will be grouped into 1 Host Node)
         for marker in HOST_PROCESS_MARKERS:
             if (
                 marker in low_name
                 or f"/{marker}" in low_cmd
                 or f"\\{marker}" in low_cmd
             ):
+                is_helper = any(
+                    flag in low_cmd
+                    for flag in ("--type=renderer", "--type=gpu-process", "--type=utility", "--type=crashpad")
+                )
                 return {
                     "kind": "host",
+                    "hostKey": marker,
                     "label": marker.capitalize(),
-                    "role": "Host IA activo",
+                    "role": "Host IA",
+                    "isElectronHelper": is_helper,
                 }
 
         return None
@@ -212,17 +354,17 @@ class AgentsWatcher:
         return Path(name).stem or "MCP Server"
 
     def scan_live_processes(self) -> list[dict[str, Any]]:
-        """Scans local processes read-only via psutil for active AI hosts and MCP servers."""
+        """Scans local processes read-only via psutil and groups Electron/Chromium host trees."""
         mcp_dir_lower = ""
         if self.settings is not None and self.settings.mcp_directory is not None:
             mcp_dir_lower = str(self.settings.mcp_directory).lower()
 
         now = time.time()
-        detected: list[dict[str, Any]] = []
+        raw_detected: list[dict[str, Any]] = []
 
         try:
             for proc in psutil.process_iter(
-                attrs=["pid", "name", "cmdline", "cwd", "create_time", "memory_info"]
+                attrs=["pid", "ppid", "name", "cmdline", "cwd", "create_time", "memory_info", "cpu_percent"]
             ):
                 info = proc.info
                 pid = int(info.get("pid") or 0)
@@ -245,12 +387,15 @@ class AgentsWatcher:
                 ram_mb = int(mem_info.rss / (1024 * 1024)) if mem_info is not None else 0
                 create_time = info.get("create_time")
                 elapsed = max(0, int(now - float(create_time))) if create_time else 0
-
+                cpu_pct = round(float(info.get("cpu_percent") or 0.0), 1)
                 target_preview = " ".join(cmdline_list)[:90] or name
-                detected.append(
+
+                raw_detected.append(
                     {
                         "id": f"proc-{pid}",
                         "name": match["label"],
+                        "hostKey": match.get("hostKey"),
+                        "isElectronHelper": match.get("isElectronHelper", False),
                         "role": match["role"],
                         "model": match["kind"].upper(),
                         "kind": match["kind"],
@@ -259,6 +404,7 @@ class AgentsWatcher:
                         "tokens": 0,
                         "pid": pid,
                         "ramMb": ram_mb,
+                        "cpuPercent": cpu_pct,
                         "elapsedSeconds": elapsed,
                         "currentTarget": target_preview,
                     }
@@ -266,30 +412,28 @@ class AgentsWatcher:
         except (psutil.Error, OSError):
             return []
 
-        # Sort hosts first, then MCP servers by RAM descending
-        detected.sort(key=lambda item: (0 if item["kind"] == "host" else 1, -item["ramMb"]))
-        return detected[:12]
+        return group_detected_processes(raw_detected)
 
     def detect_active_agents_count(self) -> int:
         if self._override_active_count is not None:
             return max(0, int(self._override_active_count))
-        return len(self.scan_live_processes())
+        return compute_active_agents_count(self.scan_live_processes())
 
     def get_state(self) -> dict[str, Any]:
-        live_nodes = (
-            [] if self._override_active_count == 0 else self.scan_live_processes()
-        )
+        live_nodes = self.scan_live_processes()
         active_count = (
             max(0, int(self._override_active_count))
             if self._override_active_count is not None
-            else len(live_nodes)
+            else compute_active_agents_count(live_nodes)
         )
         now_label = datetime.now().strftime("%H:%M:%S")
         is_running = active_count > 0
 
         hosts = [n for n in live_nodes if n.get("kind") == "host"]
         mcps = [n for n in live_nodes if n.get("kind") == "mcp"]
-        primary_host = hosts[0]["name"] if hosts else ("MCP Local" if mcps else "Sin host activo")
+        primary_host = (
+            hosts[0]["name"] if hosts else ("MCP Local" if mcps else "Sin host activo")
+        )
         max_elapsed = max((int(n.get("elapsedSeconds", 0)) for n in live_nodes), default=0)
 
         monitored_paths: list[str] = []
@@ -302,10 +446,14 @@ class AgentsWatcher:
         if live_nodes and not recent_timeline:
             recent_timeline = [
                 {
-                    "id": f"live-{node['pid']}",
+                    "id": f"live-{node['id']}",
                     "timestamp": now_label,
                     "actor": str(node["name"]),
-                    "action": f"PID {node['pid']} · {node['ramMb']} MB",
+                    "action": (
+                        f"{node['subprocessCount']} subprocesos · {node['ramMb']} MB"
+                        if node.get("subprocessCount", 1) > 1
+                        else f"PID {node['pid']} · {node['ramMb']} MB"
+                    ),
                     "filePath": str(node["currentTarget"]),
                 }
                 for node in live_nodes[:6]
@@ -326,9 +474,13 @@ class AgentsWatcher:
                 "summary": (
                     f"{len(hosts)} host · {len(mcps)} MCP activos"
                     if is_running
-                    else "Sin procesos activos"
+                    else (
+                        f"{len(hosts)} host en espera · 0 MCP activos"
+                        if hosts
+                        else "Sin procesos activos"
+                    )
                 ),
-                "strategy": "psutil + watchdog",
+                "strategy": "psutil agrupado + watchdog",
                 "activeForks": len(mcps) or active_count,
                 "updatedAt": now_label,
             },
@@ -338,7 +490,7 @@ class AgentsWatcher:
                     "id": "adv-live-status",
                     "severity": "warn" if is_running else "ok",
                     "title": (
-                        f"{active_count} procesos activos"
+                        f"{active_count} activos"
                         if is_running
                         else "Entorno libre"
                     ),

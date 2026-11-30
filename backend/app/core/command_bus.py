@@ -139,6 +139,8 @@ class CommandBus:
             return "Hito de estudio avanzado en la ruta activa."
         if action == "batch_triage_inbox" and isinstance(result, dict):
             return f"{result.get('movedCount', 0)} notas clasificadas desde inbox."
+        if action == "clean_storage" and isinstance(result, dict):
+            return f"Caché liberada: {result.get('freedMb', 0)} MB ({result.get('deletedCount', 0)} archivos)."
         return f"Acción completada: {action}."
 
     @staticmethod
@@ -147,8 +149,9 @@ class CommandBus:
         params: dict[str, Any],
         escalation_reason: Optional[str],
     ) -> str:
+        sensitive_keys = {"jellyfinapikey", "api_key", "apikey", "token", "secret", "password"}
         compact_parts = [
-            f"{k}={str(v)[:60]}"
+            f"{k}=***" if k.lower() in sensitive_keys else f"{k}={str(v)[:60]}"
             for k, v in params.items()
             if v is not None and k != "logs"
         ]

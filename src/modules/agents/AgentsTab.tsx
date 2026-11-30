@@ -360,17 +360,27 @@ export function AgentsTab({
             </div>
 
             {/* Layer 3: Process / Subagent Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3 md:mt-0">
+            <div
+              className={`grid grid-cols-1 gap-3 mt-3 md:mt-0 ${
+                agents.subagents.length === 1
+                  ? 'md:grid-cols-1 max-w-md mx-auto'
+                  : agents.subagents.length === 2
+                    ? 'md:grid-cols-2'
+                    : 'md:grid-cols-3'
+              }`}
+            >
               {agents.subagents.map((sub) => {
                 const meta = subagentStatusLabel(sub.status);
                 const isActiveNow =
                   sub.status === 'running' || sub.status === 'verifying';
+                const hasSubprocesses =
+                  typeof sub.subprocessCount === 'number' && sub.subprocessCount > 1;
 
                 return (
                   <motion.article
                     key={sub.id}
                     layout
-                    transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
                     className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-bg)] p-3.5 flex flex-col justify-between gap-3"
                   >
                     <div className="space-y-1.5">
@@ -379,9 +389,9 @@ export function AgentsTab({
                           <span
                             className={`w-2 h-2 rounded-full shrink-0 ${
                               sub.status === 'completed'
-                                ? 'bg-[var(--nd-ok)]'
+                                ? 'bg-[var(--status-ok)]'
                                 : sub.status === 'verifying'
-                                  ? 'bg-[var(--nd-warn)] animate-pulse'
+                                  ? 'bg-[var(--status-warn)] animate-pulse'
                                   : isActiveNow
                                     ? 'bg-[var(--nd-accent-rose)] animate-pulse'
                                     : 'bg-[var(--nd-fg-subtle)]'
@@ -400,7 +410,9 @@ export function AgentsTab({
                       </div>
 
                       <p className="text-[11px] text-[var(--nd-fg-muted)] leading-snug">
-                        {sub.role}
+                        {hasSubprocesses
+                          ? `${sub.subprocessCount} subprocesos · ${sub.ramMb ?? 0} MB`
+                          : sub.role}
                       </p>
                     </div>
 

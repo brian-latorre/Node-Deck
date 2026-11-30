@@ -7,90 +7,6 @@ export interface IdeaRouteResult {
   tags: string[];
 }
 
-interface RuleDef {
-  targetFile: IdeaTargetFile;
-  prefixes: string[];
-  keywords: string[];
-  tag: string;
-}
-
-const ROUTING_RULES: RuleDef[] = [
-  {
-    targetFile: 'minecraft.md',
-    prefixes: ['#mc', '#minecraft', '#packwiz'],
-    keywords: [
-      'minecraft',
-      'mod',
-      'mods',
-      'modpack',
-      'servidor',
-      'chunk',
-      'chunks',
-      'packwiz',
-      'forge',
-      'fabric',
-      'neoforge',
-      'tunnel',
-      'túnel',
-    ],
-    tag: 'minecraft',
-  },
-  {
-    targetFile: 'web.md',
-    prefixes: ['#web', '#api', '#ui', '#react'],
-    keywords: [
-      'react',
-      'api',
-      'fastapi',
-      'tailwind',
-      'css',
-      'frontend',
-      'backend',
-      'endpoint',
-      'vite',
-      'typescript',
-      'postgres',
-      'docker',
-    ],
-    tag: 'web',
-  },
-  {
-    targetFile: 'career.md',
-    prefixes: ['#study', '#career', '#estudio', '#entrevista'],
-    keywords: [
-      'entrevista',
-      'algoritmo',
-      'algoritmos',
-      'practica',
-      'práctica',
-      'cv',
-      'leetcode',
-      'sistema',
-      'arquitectura',
-      'estudio',
-      'repasar',
-      'sql',
-    ],
-    tag: 'career',
-  },
-  {
-    targetFile: 'nodedeck.md',
-    prefixes: ['#deck', '#nodedeck', '#mcp'],
-    keywords: [
-      'nodedeck',
-      'pywebview',
-      'webview2',
-      'mcp',
-      'daemon',
-      'tray',
-      'bandeja',
-      'guardia',
-      'manifest',
-    ],
-    tag: 'nodedeck',
-  },
-];
-
 const TAG_ALIAS_MAP: Record<string, { tag: string; targetFile: IdeaTargetFile }> = {
   mc: { tag: 'minecraft', targetFile: 'minecraft.md' },
   minecraft: { tag: 'minecraft', targetFile: 'minecraft.md' },
@@ -108,10 +24,37 @@ const TAG_ALIAS_MAP: Record<string, { tag: string; targetFile: IdeaTargetFile }>
   mcp: { tag: 'nodedeck', targetFile: 'nodedeck.md' },
 };
 
-const INTERNAL_META_TAGS = new Set(['inbox', 'prefijo', 'local', 'lote-ia']);
+const STRICT_EXACT_PROJECT_ALIASES: Array<{
+  word: string;
+  tag: string;
+  targetFile: IdeaTargetFile;
+}> = [
+  { word: 'minecraft', tag: 'minecraft', targetFile: 'minecraft.md' },
+  { word: 'packwiz', tag: 'minecraft', targetFile: 'minecraft.md' },
+  { word: 'nodedeck', tag: 'nodedeck', targetFile: 'nodedeck.md' },
+];
+
+const INTERNAL_META_TAGS = new Set([
+  'inbox',
+  'prefijo',
+  'local',
+  'lote',
+  'lote-ia',
+  'batch',
+  'triage',
+  'clasificar',
+]);
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesWholeWord(haystack: string, word: string): boolean {
+  const regex = new RegExp(
+    `(^|[^a-z0-9áéíóúñ_-])${escapeRegExp(word)}($|[^a-z0-9áéíóúñ_-])`,
+    'i'
+  );
+  return regex.test(haystack);
 }
 
 export function normalizeTagSlug(value: string): string {
@@ -172,7 +115,7 @@ export function routeIdeaLocally(
   const trimmed = rawInput.trim();
   const normalized = trimmed.toLowerCase();
 
-  // 1. Explicit #hashtag extraction (supports multiple tags like "#node-red #minecraft")
+  // 1. Explicit #hashtag extraction ONLY (never injects #lote or #web)
   const hashtagRegex = /(?:^|\s)#([a-zA-Z0-9áéíóúñ_-]+)/g;
   const rawTokens: string[] = [];
   let match: RegExpExecArray | null = hashtagRegex.exec(trimmed);
@@ -187,7 +130,7 @@ export function routeIdeaLocally(
 
     for (const token of rawTokens) {
       const slug = normalizeTagSlug(token);
-      if (!slug) continue;
+      if (!slug || INTERNAL_META_TAGS.has(slug)) continue;
       const alias = TAG_ALIAS_MAP[slug];
       const canonical = alias ? alias.tag : slug;
       if (!uniqueTags.includes(canonical)) {
@@ -198,61 +141,44 @@ export function routeIdeaLocally(
       }
     }
 
-    const primaryTag = uniqueTags[0] ?? 'inbox';
-    const targetFile: IdeaTargetFile =
-      resolvedTarget ?? (primaryTag === 'inbox' ? 'inbox.md' : `${primaryTag}.md`);
+    if (uniqueTags.length > 0) {
+      const primaryTag = uniqueTags[0];
+      const targetFile: IdeaTargetFile = resolvedTarget ?? `${primaryTag}.md`;
 
-    const stripped = trimmed
-      .replace(/(?:^|\s)#[a-zA-Z0-9áéíóúñ_-]+(?=\s|$)/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+      const stripped = trimmed
+        .replace(/(?:^|\s)#[a-zA-Z0-9áéíóúñ_-]+(?=\s|$)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
 
-    const firstRaw = rawTokens[0].toLowerCase();
-    const matchedRule =
-      rawTokens.length === 1
-        ? TAG_ALIAS_MAP[normalizeTagSlug(firstRaw)]
-          ? `Prefijo #${firstRaw}`
-          : `Etiqueta #${primaryTag}`
-        : `Etiquetas ${uniqueTags.map((t) => `#${t}`).join(' ')}`;
+      const firstRaw = rawTokens[0].toLowerCase();
+      const matchedRule =
+        rawTokens.length === 1
+          ? TAG_ALIAS_MAP[normalizeTagSlug(firstRaw)]
+            ? `Prefijo #${firstRaw}`
+            : `Etiqueta #${primaryTag}`
+          : `Etiquetas ${uniqueTags.map((t) => `#${t}`).join(' ')}`;
 
-    return {
-      targetFile,
-      matchedRule,
-      cleanText: stripped || trimmed,
-      tags: uniqueTags.length > 0 ? uniqueTags : ['inbox'],
-    };
-  }
-
-  // 2. Discovered project slug check
-  const matchedProjectTags: string[] = [];
-  for (const rawSlug of discoveredSlugs) {
-    const slug = normalizeTagSlug(rawSlug);
-    if (!slug || slug.length < 3) continue;
-    const regex = new RegExp(
-      `(^|[^a-z0-9áéíóúñ_-])${escapeRegExp(slug)}($|[^a-z0-9áéíóúñ_-])`,
-      'i'
-    );
-    if (regex.test(normalized) && !matchedProjectTags.includes(slug)) {
-      matchedProjectTags.push(slug);
+      return {
+        targetFile,
+        matchedRule,
+        cleanText: stripped || trimmed,
+        tags: uniqueTags,
+      };
     }
   }
 
-  // 3. Deterministic keyword check (word boundaries include _ and - to avoid splitting project slugs)
-  for (const rule of ROUTING_RULES) {
-    for (const keyword of rule.keywords) {
-      const regex = new RegExp(
-        `(^|[^a-z0-9áéíóúñ_-])${escapeRegExp(keyword)}($|[^a-z0-9áéíóúñ_-])`,
-        'i'
-      );
-      if (regex.test(normalized)) {
-        const combinedTags = Array.from(new Set([rule.tag, ...matchedProjectTags]));
-        return {
-          targetFile: rule.targetFile,
-          matchedRule: `Palabra clave "${keyword}"`,
-          cleanText: trimmed,
-          tags: combinedTags,
-        };
-      }
+  // 2. Exact whole-word match against discovered local project folders
+  const matchedProjectTags: string[] = [];
+  for (const rawSlug of discoveredSlugs) {
+    const slug = normalizeTagSlug(rawSlug);
+    if (!slug || slug.length < 3 || INTERNAL_META_TAGS.has(slug)) continue;
+    const spaced = slug.replace(/-/g, ' ');
+    if (
+      (matchesWholeWord(normalized, slug) ||
+        (spaced !== slug && matchesWholeWord(normalized, spaced))) &&
+      !matchedProjectTags.includes(slug)
+    ) {
+      matchedProjectTags.push(slug);
     }
   }
 
@@ -266,7 +192,19 @@ export function routeIdeaLocally(
     };
   }
 
-  // 4. Fallback to inbox.md
+  // 3. Exact whole-word match for known workspace pillars (no generic catch-alls)
+  for (const alias of STRICT_EXACT_PROJECT_ALIASES) {
+    if (matchesWholeWord(normalized, alias.word)) {
+      return {
+        targetFile: alias.targetFile,
+        matchedRule: `Proyecto "${alias.word}"`,
+        cleanText: trimmed,
+        tags: [alias.tag],
+      };
+    }
+  }
+
+  // 4. Unmatched notes stay cleanly in inbox (never forced into #web or #lote)
   return {
     targetFile: 'inbox.md',
     matchedRule: 'Sin coincidencia (inbox)',
@@ -297,45 +235,30 @@ export function buildIdeaFrontmatterPreview(
   return lines.join('\n');
 }
 
-export function classifyInboxForBatchTriage(rawText: string): {
+export function classifyInboxForBatchTriage(
+  rawText: string,
+  discoveredSlugs: string[] = []
+): {
+  matched: boolean;
   targetFile: IdeaTargetFile;
   matchedRule: string;
   tags: string[];
 } {
-  const direct = routeIdeaLocally(rawText);
+  const direct = routeIdeaLocally(rawText, discoveredSlugs);
   if (direct.targetFile !== 'inbox.md') {
     return {
+      matched: true,
       targetFile: direct.targetFile,
-      matchedRule: 'Lote IA (regla detectada)',
-      tags: [...direct.tags.filter((t) => t !== 'local'), 'lote-ia'],
+      matchedRule: direct.matchedRule,
+      tags: direct.tags.filter((t) => !INTERNAL_META_TAGS.has(normalizeTagSlug(t))),
     };
   }
 
-  const lower = rawText.toLowerCase();
-  if (/mapa|textura|ram|backup|respaldo|jugadores|mundo/.test(lower)) {
-    return {
-      targetFile: 'minecraft.md',
-      matchedRule: 'Lote IA (contexto juego)',
-      tags: ['minecraft', 'lote-ia'],
-    };
-  }
-  if (/portafolio|postular|ingles|inglés|libro|curso|nota/.test(lower)) {
-    return {
-      targetFile: 'career.md',
-      matchedRule: 'Lote IA (estudio)',
-      tags: ['career', 'lote-ia'],
-    };
-  }
-  if (/atajo|ventana|sonido|tema|icono|ícono/.test(lower)) {
-    return {
-      targetFile: 'nodedeck.md',
-      matchedRule: 'Lote IA (escritorio)',
-      tags: ['nodedeck', 'lote-ia'],
-    };
-  }
+  // Never hallucinate #lote or #web on unmatched notes — keep cleanly in inbox.
   return {
-    targetFile: 'web.md',
-    matchedRule: 'Lote IA (desarrollo)',
-    tags: ['web', 'lote-ia'],
+    matched: false,
+    targetFile: 'inbox.md',
+    matchedRule: 'Sin coincidencia (inbox)',
+    tags: ['inbox'],
   };
 }

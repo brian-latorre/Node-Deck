@@ -25,7 +25,7 @@ class Settings(BaseSettings):
 
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8765)
-    version: str = Field(default="0.4.5")
+    version: str = Field(default="0.5.0")
 
     scan_roots: List[str] = Field(default_factory=lambda: list(DEFAULT_SCAN_ROOTS))
     db_path: Path = Field(default=Path("backend/data/nodedeck.db"))
@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     mcp_directory: Optional[Path] = Field(default=None)
     mcp_switch_script: Optional[Path] = Field(default=None)
     mcp_client_config_path: Optional[Path] = Field(default=None)
+    scripts_dir: Optional[Path] = Field(default=None)
     dist_dir: Optional[Path] = Field(default=None)
 
     approval_timeout_seconds: float = Field(default=30.0)
@@ -69,6 +70,7 @@ class Settings(BaseSettings):
         "mcp_directory",
         "mcp_switch_script",
         "mcp_client_config_path",
+        "scripts_dir",
         mode="before",
     )
     @classmethod

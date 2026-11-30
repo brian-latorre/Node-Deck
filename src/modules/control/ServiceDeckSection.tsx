@@ -5,21 +5,29 @@ import {
   ChevronDown,
   Copy,
   Eraser,
+  ExternalLink,
   Play,
   Plus,
+  Radio,
   RotateCw,
-  Square,
   ScrollText,
+  Square,
 } from 'lucide-react';
-import type { ServiceItem, ServiceLogsResponse } from '../../types/nodedeck';
+import type {
+  DetectedServiceItem,
+  ServiceItem,
+  ServiceLogsResponse,
+} from '../../types/nodedeck';
 import { formatDurationShort } from '../../utils/projectFilter';
 
 interface ServiceDeckSectionProps {
   services: ServiceItem[];
+  detectedServices: DetectedServiceItem[];
   onControlService: (
     serviceId: string,
     action: 'start' | 'stop' | 'restart'
   ) => void;
+  onStopDetectedService: (pid: number) => void;
   onFetchServiceLogs: (
     serviceId: string,
     lines?: number
@@ -29,7 +37,9 @@ interface ServiceDeckSectionProps {
 
 export function ServiceDeckSection({
   services,
+  detectedServices,
   onControlService,
+  onStopDetectedService,
   onFetchServiceLogs,
   onOpenRegisterModal,
 }: ServiceDeckSectionProps) {
@@ -83,15 +93,15 @@ export function ServiceDeckSection({
     if (status === 'RUNNING') {
       return {
         label: 'Activo',
-        textClass: 'text-[var(--nd-ok)]',
-        dotClass: 'bg-[var(--nd-ok)]',
+        textClass: 'text-[var(--status-ok)]',
+        dotClass: 'bg-[var(--status-ok)]',
       };
     }
     if (status === 'ERROR') {
       return {
         label: 'Error',
-        textClass: 'text-[var(--nd-err)]',
-        dotClass: 'bg-[var(--nd-err)]',
+        textClass: 'text-[var(--status-danger)]',
+        dotClass: 'bg-[var(--status-danger)]',
       };
     }
     return {
@@ -119,7 +129,7 @@ export function ServiceDeckSection({
   return (
     <section
       aria-label="Servicios locales"
-      className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] flex flex-col"
+      className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] flex flex-col overflow-hidden"
     >
       <div className="px-4 py-3 border-b border-[var(--nd-border)] flex items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5 min-w-0">
@@ -142,7 +152,7 @@ export function ServiceDeckSection({
       </div>
 
       {services.length === 0 ? (
-        <div className="px-4 py-8 text-center text-xs text-[var(--nd-fg-muted)]">
+        <div className="px-4 py-7 text-center text-xs text-[var(--nd-fg-muted)]">
           Sin servicios registrados.
         </div>
       ) : (
@@ -176,6 +186,11 @@ export function ServiceDeckSection({
                       {service.autoStart && (
                         <span className="text-[10.5px] font-mono text-[var(--nd-fg-subtle)] shrink-0">
                           · auto
+                        </span>
+                      )}
+                      {service.source === 'auto-script' && (
+                        <span className="text-[10.5px] font-mono text-[var(--nd-fg-subtle)] shrink-0">
+                          · script
                         </span>
                       )}
                     </div>
@@ -221,7 +236,7 @@ export function ServiceDeckSection({
                           type="button"
                           onClick={() => onControlService(service.id, 'stop')}
                           aria-label={`Detener ${service.name}`}
-                          className="h-7 px-2.5 rounded-full border border-[var(--nd-border)] text-[var(--nd-fg-muted)] hover:text-[var(--nd-err)] hover:border-rose-500/40 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                          className="h-7 px-2.5 rounded-full border border-[var(--nd-border)] text-[var(--nd-fg-muted)] hover:text-[var(--status-danger)] hover:border-[var(--status-danger-border)] text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <Square className="w-2.5 h-2.5" />
                           <span>Detener</span>
@@ -259,7 +274,7 @@ export function ServiceDeckSection({
                       initial={{ opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: 'auto' }}
                       exit={{ opacity: 0, height: 0 }}
-                      transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
                       className="overflow-hidden"
                     >
                       <div className="mt-2.5 p-3 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-bg)] space-y-2">
@@ -283,7 +298,7 @@ export function ServiceDeckSection({
                             >
                               {copiedId === service.id ? (
                                 <>
-                                  <Check className="w-3 h-3 text-[var(--nd-ok)]" />
+                                  <Check className="w-3 h-3 text-[var(--status-ok)]" />
                                   <span>Copiado</span>
                                 </>
                               ) : (
@@ -336,6 +351,89 @@ export function ServiceDeckSection({
           })}
         </div>
       )}
+
+      {/* Passively Auto-Discovered Live Services */}
+      <div className="border-t border-[var(--nd-border)] bg-[var(--nd-surface-muted)]/45">
+        <div className="px-4 py-2.5 flex items-center justify-between gap-2 border-b border-[var(--nd-border)]/70">
+          <div className="flex items-center gap-2 min-w-0">
+            <Radio className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" />
+            <h3 className="text-xs font-semibold text-[var(--nd-fg)] whitespace-nowrap">
+              Detectados en vivo
+            </h3>
+            <span className="text-[11px] font-mono tabular-nums text-[var(--nd-fg-muted)]">
+              {detectedServices.length}
+            </span>
+          </div>
+          <span className="text-[10.5px] font-mono text-[var(--nd-fg-subtle)] whitespace-nowrap">
+            Puertos activos
+          </span>
+        </div>
+
+        {detectedServices.length === 0 ? (
+          <div className="px-4 py-3.5 text-[11px] text-[var(--nd-fg-subtle)]">
+            Sin servidores locales detectados en escucha.
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--nd-border)]/70">
+            <AnimatePresence mode="popLayout" initial={false}>
+              {detectedServices.map((live) => (
+                <motion.div
+                  key={live.id}
+                  layout
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.98 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  className="px-4 py-2.5 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-2 py-0.5 rounded-full border border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] font-mono text-[10.5px] font-semibold tabular-nums text-[var(--status-ok)] shrink-0">
+                        :{live.port}
+                      </span>
+                      <span className="text-xs font-semibold text-[var(--nd-fg)] truncate">
+                        {live.name}
+                      </span>
+                      <span className="text-[10.5px] font-mono text-[var(--nd-fg-subtle)] truncate hidden sm:inline">
+                        {live.processName}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center gap-2 text-[11px] font-mono tabular-nums text-[var(--nd-fg-muted)]">
+                      <span>RAM {live.ramMb} MB</span>
+                      <span aria-hidden="true">·</span>
+                      <span>PID {live.pid}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {live.url && (
+                      <a
+                        href={live.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Abrir ${live.name} en navegador`}
+                        className="h-7 px-2.5 rounded-full border border-[var(--nd-border)] bg-[var(--nd-surface)] hover:bg-[var(--nd-surface-hover)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center gap-1 transition-colors whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3 h-3 text-[var(--nd-accent)]" />
+                        <span>Abrir URL</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onStopDetectedService(live.pid)}
+                      aria-label={`Detener ${live.name} puerto ${live.port}`}
+                      className="h-7 px-2.5 rounded-full border border-[var(--nd-border)] bg-[var(--nd-surface)] text-[var(--nd-fg-muted)] hover:text-[var(--status-danger)] hover:border-[var(--status-danger-border)] text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Square className="w-2.5 h-2.5" />
+                      <span>Detener</span>
+                    </button>
+                  </div>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

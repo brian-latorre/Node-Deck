@@ -64,14 +64,14 @@ export function TopNavBar({
               onClick={() => onSelectTab(tab.id)}
               className={`relative h-7 px-3.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)] ${
                 isActive
-                  ? 'text-white'
+                  ? 'text-[var(--nd-cta-fg)]'
                   : 'text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)]'
               }`}
             >
               {isActive && (
                 <motion.span
                   layoutId="nodedeck-active-tab"
-                  transition={{ type: 'spring', stiffness: 400, damping: 30 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
                   className="absolute inset-0 rounded-full nd-cta-gradient shadow-xs"
                 />
               )}
@@ -80,7 +80,7 @@ export function TopNavBar({
               {countHint !== null && (
                 <span
                   className={`relative z-10 font-mono text-[10px] tabular-nums ${
-                    isActive ? 'text-white/85' : 'text-[var(--nd-fg-subtle)]'
+                    isActive ? 'opacity-85' : 'text-[var(--nd-fg-subtle)]'
                   }`}
                 >
                   {countHint}
