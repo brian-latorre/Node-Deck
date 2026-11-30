@@ -96,25 +96,20 @@ export function RegisterScriptModal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 380, damping: 28 }}
-            className="relative z-10 w-full max-w-2xl rounded-xl border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] shadow-2xl overflow-hidden"
+            className="relative z-10 w-full max-w-2xl rounded-2xl border border-[var(--nd-border-strong)] bg-[var(--nd-surface)] shadow-2xl overflow-hidden"
           >
             <div className="px-5 py-3.5 border-b border-[var(--nd-border)] flex items-center justify-between gap-3">
-              <div>
-                <h2
-                  id="register-script-title"
-                  className="text-sm font-semibold text-[var(--nd-fg)]"
-                >
-                  Registrar script local
-                </h2>
-                <p className="text-xs text-[var(--nd-fg-muted)]">
-                  Agrega el proceso al panel y genera nodedeck.manifest.json.
-                </p>
-              </div>
+              <h2
+                id="register-script-title"
+                className="text-sm font-semibold text-[var(--nd-fg)]"
+              >
+                Registrar script
+              </h2>
               <button
                 type="button"
                 onClick={onClose}
                 aria-label="Cerrar modal"
-                className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] cursor-pointer"
+                className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -131,7 +126,7 @@ export function RegisterScriptModal({
                     htmlFor="script-name-input"
                     className="block text-xs font-medium text-[var(--nd-fg)] mb-1"
                   >
-                    Nombre del servicio
+                    Nombre
                   </label>
                   <TextInput
                     id="script-name-input"
@@ -139,7 +134,7 @@ export function RegisterScriptModal({
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, name: e.target.value }))
                     }
-                    placeholder="Ej. Packwiz Auto Sync"
+                    placeholder="Packwiz Auto Sync"
                   />
                   {errors.name && (
                     <p className="mt-1 text-[11px] text-[var(--nd-err)]">
@@ -200,7 +195,7 @@ export function RegisterScriptModal({
                   onChange={(checked) =>
                     setDraft((prev) => ({ ...prev, autoStart: checked }))
                   }
-                  label="Iniciar al abrir NodeDeck (autoStart)"
+                  label="Auto-inicio"
                 />
               </div>
 
@@ -213,7 +208,7 @@ export function RegisterScriptModal({
                   <button
                     type="button"
                     onClick={handleCopySnippet}
-                    className="h-6 px-2 rounded border border-[var(--nd-border)] text-[11px] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] flex items-center gap-1 cursor-pointer"
+                    className="h-6 px-2.5 rounded-full border border-[var(--nd-border)] text-[11px] text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] flex items-center gap-1 cursor-pointer"
                   >
                     {copied ? (
                       <>
@@ -229,7 +224,7 @@ export function RegisterScriptModal({
                   </button>
                 </div>
 
-                <pre className="flex-1 p-3 rounded-lg border border-[var(--nd-border)] bg-[var(--nd-bg)] font-mono text-[11px] leading-relaxed text-[var(--nd-fg-muted)] overflow-auto max-h-56 nd-scroll select-text">
+                <pre className="flex-1 p-3 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-bg)] font-mono text-[11px] leading-relaxed text-[var(--nd-fg-muted)] overflow-auto max-h-56 nd-scroll select-text">
                   {manifestSnippet}
                 </pre>
               </div>
@@ -238,16 +233,16 @@ export function RegisterScriptModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="h-8 px-3.5 rounded-lg border border-[var(--nd-border-strong)] text-xs font-medium text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] cursor-pointer"
+                  className="h-8 px-4 rounded-full border border-[var(--nd-border-strong)] text-xs font-medium text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="h-8 px-4 rounded-lg bg-[var(--nd-accent)] text-white text-xs font-semibold hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                  className="h-8 px-4 rounded-full nd-cta-gradient text-xs font-semibold disabled:opacity-50 cursor-pointer"
                 >
-                  Guardar script
+                  Guardar
                 </button>
               </div>
             </form>

@@ -2,43 +2,49 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --nd-bg: #f4f6fa;
+  --nd-bg: #f8f6fa;
   --nd-surface: #ffffff;
-  --nd-surface-muted: #edf1f7;
-  --nd-surface-hover: #e5ebf3;
-  --nd-border: #d8e0ec;
-  --nd-border-strong: #c2cede;
-  --nd-fg: #0f172a;
-  --nd-fg-muted: #526176;
-  --nd-fg-subtle: #78879c;
-  --nd-accent: #2563eb;
-  --nd-accent-soft: rgba(37, 99, 235, 0.1);
-  --nd-dot-off: #dce3ee;
-  --nd-dot-mid: #93c5fd;
-  --nd-dot-on: #2563eb;
+  --nd-surface-muted: #f2eef6;
+  --nd-surface-hover: #ebe5f2;
+  --nd-border: #e6e0ec;
+  --nd-border-strong: #d4cadf;
+  --nd-fg: #181320;
+  --nd-fg-muted: #5c536b;
+  --nd-fg-subtle: #837994;
+  --nd-accent: #7e22ce;
+  --nd-accent-rose: #be185d;
+  --nd-accent-soft: rgba(126, 34, 206, 0.1);
+  --nd-rose-soft: rgba(190, 24, 93, 0.1);
+  --nd-cta-gradient: linear-gradient(135deg, #7e22ce 0%, #be185d 100%);
+  --nd-dot-off: #e7e1ee;
+  --nd-dot-mid: #c084fc;
+  --nd-dot-on: #9333ea;
   --nd-ok: #15803d;
   --nd-warn: #b45309;
-  --nd-err: #b91c1c;
+  --nd-err: #be123c;
 }
 
 .dark {
-  --nd-bg: #0b0e14;
-  --nd-surface: #12161f;
-  --nd-surface-muted: #171c27;
-  --nd-surface-hover: #1e2534;
-  --nd-border: #232b3a;
-  --nd-border-strong: #323e54;
-  --nd-fg: #e7edf7;
-  --nd-fg-muted: #93a1b8;
-  --nd-fg-subtle: #66758f;
-  --nd-accent: #3b82f6;
-  --nd-accent-soft: rgba(59, 130, 246, 0.16);
-  --nd-dot-off: #1f2736;
-  --nd-dot-mid: #1d4ed8;
-  --nd-dot-on: #38bdf8;
-  --nd-ok: #22c55e;
-  --nd-warn: #f59e0b;
-  --nd-err: #ef4444;
+  --nd-bg: #09080c;
+  --nd-surface: #121017;
+  --nd-surface-muted: #1a1622;
+  --nd-surface-hover: #221d2d;
+  --nd-border: rgba(255, 255, 255, 0.07);
+  --nd-border-strong: rgba(255, 255, 255, 0.13);
+  --nd-fg: #f5f3f7;
+  --nd-fg-muted: #9b94a8;
+  --nd-fg-subtle: #686175;
+  --nd-accent: #a855f7;
+  --nd-accent-rose: #e879a9;
+  --nd-accent-soft: rgba(168, 85, 247, 0.14);
+  --nd-rose-soft: rgba(232, 121, 169, 0.14);
+  --nd-cta-gradient: linear-gradient(135deg, #9333ea 0%, #db2777 100%);
+  --nd-dot-off: #211c2b;
+  --nd-dot-mid: #7e22ce;
+  --nd-dot-on: #e879a9;
+  --nd-ok: #34d399;
+  --nd-warn: #fbbf24;
+  --nd-err: #fb7185;
 }
 
 @layer base {
@@ -53,6 +59,7 @@
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background-color: var(--nd-bg);
     color: var(--nd-fg);
+    -webkit-font-smoothing: antialiased;
   }
 
   code,
@@ -66,7 +73,46 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Global custom thin scrollbars matching Dark & Light tokens */
+/* Primary CTA & active pill gradient (matte plum -> rose) */
+.nd-cta-gradient {
+  background-image: var(--nd-cta-gradient);
+  color: #ffffff;
+}
+
+.nd-cta-gradient:hover {
+  filter: brightness(1.07);
+}
+
+/* Restrained radial ambient glow behind active focus input & active metric focus */
+.nd-focus-glow {
+  position: relative;
+}
+
+.nd-focus-glow::before {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  border-radius: 9999px;
+  background: radial-gradient(
+    ellipse at 50% 50%,
+    rgba(168, 85, 247, 0.13) 0%,
+    rgba(232, 121, 169, 0.08) 42%,
+    transparent 74%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.nd-metric-glow {
+  background-image: radial-gradient(
+    120% 90% at 15% 0%,
+    rgba(168, 85, 247, 0.11) 0%,
+    rgba(232, 121, 169, 0.05) 38%,
+    transparent 72%
+  );
+}
+
+/* Global custom thin scrollbars */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--nd-border-strong) transparent;
@@ -86,7 +132,7 @@
 *::-webkit-scrollbar-thumb,
 .nd-scroll::-webkit-scrollbar-thumb {
   background-color: var(--nd-border-strong);
-  border-radius: 3px;
+  border-radius: 9999px;
 }
 
 *::-webkit-scrollbar-thumb:hover,

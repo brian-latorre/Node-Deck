@@ -35,7 +35,7 @@ export function ToastStack({ toasts, onDismiss, onUndo }: ToastStackProps) {
               : toast.tone === 'warn'
                 ? 'border-amber-500/45'
                 : toast.tone === 'error'
-                  ? 'border-red-500/45'
+                  ? 'border-rose-500/45'
                   : 'border-[var(--nd-border-strong)]';
 
           const showUndo = Boolean(toast.undoable && toast.undoPayload && onUndo);
@@ -47,7 +47,7 @@ export function ToastStack({ toasts, onDismiss, onUndo }: ToastStackProps) {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.97 }}
               transition={{ type: 'spring', stiffness: 380, damping: 28 }}
-              className={`pointer-events-auto px-3 py-2 rounded-lg border ${borderTone} bg-[var(--nd-surface)] text-xs text-[var(--nd-fg)] shadow-lg flex items-center justify-between gap-2.5`}
+              className={`pointer-events-auto px-3.5 py-2.5 rounded-2xl border ${borderTone} bg-[var(--nd-surface)] text-xs text-[var(--nd-fg)] shadow-lg flex items-center justify-between gap-2.5`}
             >
               <span className="leading-snug">{toast.message}</span>
 
@@ -57,7 +57,7 @@ export function ToastStack({ toasts, onDismiss, onUndo }: ToastStackProps) {
                     type="button"
                     disabled={undoingId === toast.id}
                     onClick={() => void handleUndo(toast)}
-                    className="h-6 px-2 rounded border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] hover:border-[var(--nd-accent)] text-[11px] font-semibold text-[var(--nd-accent)] disabled:opacity-50 flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
+                    className="h-6 px-2.5 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] hover:border-[var(--nd-accent)] text-[11px] font-semibold text-[var(--nd-accent)] disabled:opacity-50 flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
                   >
                     <Undo2 className="w-3 h-3" />
                     <span>Deshacer</span>

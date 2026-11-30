@@ -2,6 +2,19 @@ import type { NodeDeckSnapshot } from '../types/nodedeck';
 
 export function createInitialMockSnapshot(): NodeDeckSnapshot {
   return {
+    settings: {
+      mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+      mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
+      mcpClientConfigPath: 'C:\\Users\\Dev\\AppData\\Roaming\\Claude\\claude_desktop_config.json',
+      transcriptPath: '~/.nodedeck/logs/transcript.jsonl',
+      scanRoots: [
+        'C:\\Dev\\Development',
+        'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+      ],
+      obsidianDailyDir: '',
+      hideCareerBar: false,
+    },
+    hideCareerBar: false,
     idleGuard: {
       armed: false,
       timeoutSeconds: 60,

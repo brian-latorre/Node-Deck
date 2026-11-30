@@ -63,6 +63,9 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "get_mcp_status": PermissionLevel.READ_ONLY,
     "get_telemetry_summary": PermissionLevel.READ_ONLY,
     "get_career_status": PermissionLevel.READ_ONLY,
+    "get_settings": PermissionLevel.READ_ONLY,
+    "validate_settings_paths": PermissionLevel.READ_ONLY,
+    "rescan_mcp": PermissionLevel.READ_ONLY,
     # Level 1: Autonomous Reversible
     "start_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "stop_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
@@ -74,10 +77,16 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "select_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "complete_career_step": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "add_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "update_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "delete_career_track": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "run_project_action": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "create_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "update_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "delete_mcp_profile": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     # Level 2: Explicit UI Approval Required when actor == "agent"
     "restart_ai_client": PermissionLevel.EXPLICIT_APPROVAL,
     "update_mcp_config": PermissionLevel.EXPLICIT_APPROVAL,
+    "update_settings": PermissionLevel.EXPLICIT_APPROVAL,
     "delete_service": PermissionLevel.EXPLICIT_APPROVAL,
     "arm_shutdown_guard": PermissionLevel.EXPLICIT_APPROVAL,
 }

@@ -13,6 +13,24 @@ export interface ConnectionState {
   lastCheckedAt: string | null;
 }
 
+export interface RuntimeSettings {
+  mcpDirectory: string;
+  mcpSwitchScript: string;
+  mcpClientConfigPath: string;
+  transcriptPath: string;
+  scanRoots: string[];
+  obsidianDailyDir: string;
+  hideCareerBar: boolean;
+}
+
+export interface PathValidationItem {
+  key: string;
+  label: string;
+  path: string;
+  status: 'ok' | 'missing' | 'empty';
+  detail: string;
+}
+
 export interface IdleGuardState {
   armed: boolean;
   timeoutSeconds: number;
@@ -69,7 +87,7 @@ export interface RegisterScriptPayload {
   autoStart: boolean;
 }
 
-export type McpProfileId = 'web-dev' | 'minecraft' | 'study-research';
+export type McpProfileId = string;
 
 export interface McpServer {
   id: string;
@@ -79,12 +97,23 @@ export interface McpServer {
   estimatedContextTokens: number;
   toolsCount: number;
   profiles: McpProfileId[];
+  source?: string;
 }
 
 export interface McpProfile {
   id: McpProfileId;
   label: string;
+  description?: string;
   serverIds: string[];
+}
+
+export interface McpStatusResponse {
+  servers: McpServer[];
+  profiles: McpProfile[];
+  configPath?: string;
+  mcpDirectory?: string;
+  switchScript?: string;
+  estimatedContextTokens?: number;
 }
 
 export type ProjectEnvironment = 'development' | 'ai-dev';
@@ -123,6 +152,10 @@ export interface SubagentNode {
   progress: number;
   tokens: number;
   currentTarget: string;
+  pid?: number;
+  ramMb?: number;
+  elapsedSeconds?: number;
+  kind?: 'host' | 'mcp';
 }
 
 export interface RoutingDecision {
@@ -149,6 +182,12 @@ export interface AgentTimelineEvent {
   filePath?: string;
 }
 
+export interface RecentFileEvent {
+  path: string;
+  action: string;
+  timestamp: string;
+}
+
 export interface AgentOrchestrationState {
   sessionId: string;
   status: 'idle' | 'running' | 'completed';
@@ -161,6 +200,9 @@ export interface AgentOrchestrationState {
   subagents: SubagentNode[];
   advisorFeed: AdvisorNote[];
   timeline: AgentTimelineEvent[];
+  monitoredPaths?: string[];
+  monitoredPatterns?: string[];
+  recentFiles?: RecentFileEvent[];
 }
 
 export type StandardIdeaTargetFile =
@@ -207,6 +249,13 @@ export interface CareerTrack {
   streakDays: number;
 }
 
+export interface UpdateCareerTrackPayload {
+  name?: string;
+  currentMilestone?: string;
+  totalSteps?: number;
+  completedSteps?: number;
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warn' | 'error';
@@ -240,6 +289,8 @@ export interface NodeDeckSnapshot {
   activeCareerTrackId: string;
   idleGuard: IdleGuardState;
   pendingApprovals?: PendingApproval[];
+  settings?: RuntimeSettings;
+  hideCareerBar?: boolean;
 }
 
 export type WsEventType =
@@ -255,6 +306,7 @@ export type WsEventType =
   | 'mcp_updated'
   | 'career_updated'
   | 'idle_guard_updated'
+  | 'settings_updated'
   | 'agent_action_toast';
 
 export interface WsEventPayload extends Partial<NodeDeckSnapshot> {
@@ -285,6 +337,11 @@ export interface INodeDeckAdapter {
     onEvent: (envelope: WsEventEnvelope) => void,
     onConnectionChange?: (connected: boolean) => void
   ): () => void;
+  getSettings(): Promise<RuntimeSettings>;
+  updateSettings(patch: Partial<RuntimeSettings>): Promise<RuntimeSettings>;
+  validateSettingsPaths(
+    candidate?: Partial<RuntimeSettings>
+  ): Promise<PathValidationItem[]>;
   resolveApproval(approvalId: string, approved: boolean): Promise<ActionResult>;
   executeUndo(undoPayload: Record<string, unknown>): Promise<ActionResult>;
   toggleIdleGuard(): Promise<IdleGuardState>;
@@ -296,6 +353,19 @@ export interface INodeDeckAdapter {
   registerScript(payload: RegisterScriptPayload): Promise<ServiceItem>;
   toggleMcpServer(serverId: string): Promise<McpServer[]>;
   applyMcpProfile(profileId: McpProfileId): Promise<McpServer[]>;
+  rescanMcp(): Promise<McpStatusResponse>;
+  createMcpProfile(
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]>;
+  updateMcpProfile(
+    profileId: string,
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]>;
+  deleteMcpProfile(profileId: string): Promise<McpProfile[]>;
   safeRestartClient(): Promise<ActionResult>;
   setSimulatedActiveAgents(count: number): Promise<AgentOrchestrationState>;
   runProjectAction(
@@ -314,5 +384,12 @@ export interface INodeDeckAdapter {
     name: string,
     firstMilestone: string,
     totalSteps: number
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }>;
+  updateCareerTrack(
+    trackId: string,
+    patch: UpdateCareerTrackPayload
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }>;
+  deleteCareerTrack(
+    trackId: string
   ): Promise<{ tracks: CareerTrack[]; activeId: string }>;
 }

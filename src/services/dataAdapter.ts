@@ -6,13 +6,18 @@ import type {
   IdeaNote,
   IdleGuardState,
   INodeDeckAdapter,
+  McpProfile,
   McpProfileId,
   McpServer,
+  McpStatusResponse,
   NodeDeckSnapshot,
+  PathValidationItem,
   ProjectActionType,
   RegisterScriptPayload,
+  RuntimeSettings,
   ServiceItem,
   ServiceLogsResponse,
+  UpdateCareerTrackPayload,
   WsEventEnvelope,
 } from '../types/nodedeck';
 import {
@@ -25,6 +30,19 @@ import { createInitialMockSnapshot } from './mockSeed';
 
 export const LOCAL_API_BASE = 'http://127.0.0.1:8765';
 export const LOCAL_WS_URL = 'ws://127.0.0.1:8765/ws';
+
+const DEFAULT_MOCK_SETTINGS: RuntimeSettings = {
+  mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+  mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
+  mcpClientConfigPath: '',
+  transcriptPath: '',
+  scanRoots: [
+    'C:\\Dev\\Development',
+    'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+  ],
+  obsidianDailyDir: '',
+  hideCareerBar: false,
+};
 
 function nowTimeLabel(): string {
   const now = new Date();
@@ -54,10 +72,93 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
   constructor(initialState?: NodeDeckSnapshot) {
     this.state = initialState ? deepClone(initialState) : createInitialMockSnapshot();
+    if (!this.state.settings) {
+      this.state.settings = deepClone(DEFAULT_MOCK_SETTINGS);
+    }
+    if (!this.state.agents.monitoredPaths) {
+      this.state.agents.monitoredPaths = [...this.state.settings.scanRoots];
+    }
+    if (!this.state.agents.monitoredPatterns) {
+      this.state.agents.monitoredPatterns = [
+        'claude',
+        'codex',
+        'cursor',
+        'antigravity',
+        'blender-mcp',
+        'fastmcp',
+      ];
+    }
   }
 
   async getInitialSnapshot(): Promise<NodeDeckSnapshot> {
     return deepClone(this.state);
+  }
+
+  async getSettings(): Promise<RuntimeSettings> {
+    return deepClone(this.state.settings ?? DEFAULT_MOCK_SETTINGS);
+  }
+
+  async updateSettings(patch: Partial<RuntimeSettings>): Promise<RuntimeSettings> {
+    const current = this.state.settings ?? deepClone(DEFAULT_MOCK_SETTINGS);
+    const next: RuntimeSettings = {
+      ...current,
+      ...patch,
+      scanRoots: patch.scanRoots
+        ? patch.scanRoots.map((s) => s.trim()).filter(Boolean)
+        : current.scanRoots,
+    };
+    this.state.settings = next;
+    this.state.hideCareerBar = next.hideCareerBar;
+    this.state.agents.monitoredPaths = [...next.scanRoots];
+    return deepClone(next);
+  }
+
+  async validateSettingsPaths(
+    candidate?: Partial<RuntimeSettings>
+  ): Promise<PathValidationItem[]> {
+    const cfg = { ...(this.state.settings ?? DEFAULT_MOCK_SETTINGS), ...(candidate ?? {}) };
+    const mk = (
+      key: string,
+      label: string,
+      path: string,
+      optional = false
+    ): PathValidationItem => {
+      const clean = path.trim();
+      if (!clean) {
+        return {
+          key,
+          label,
+          path: '',
+          status: optional ? 'empty' : 'missing',
+          detail: optional ? 'Opcional' : 'Sin ruta',
+        };
+      }
+      return {
+        key,
+        label,
+        path: clean,
+        status: 'ok',
+        detail: 'Validado (Mock)',
+      };
+    };
+
+    return [
+      mk('mcpDirectory', 'Carpeta MCP', cfg.mcpDirectory),
+      mk('mcpSwitchScript', 'Script MCP Switch', cfg.mcpSwitchScript, true),
+      mk('mcpClientConfigPath', 'Config JSON cliente', cfg.mcpClientConfigPath, true),
+      mk('transcriptPath', 'Logs JSONL', cfg.transcriptPath, true),
+      mk('obsidianDailyDir', 'Obsidian Daily', cfg.obsidianDailyDir, true),
+      {
+        key: 'scanRoots',
+        label: 'Raíces de proyectos',
+        path: cfg.scanRoots.join(', '),
+        status: cfg.scanRoots.length > 0 ? 'ok' : 'missing',
+        detail:
+          cfg.scanRoots.length > 0
+            ? `${cfg.scanRoots.length}/${cfg.scanRoots.length} rutas (Mock)`
+            : 'Sin rutas',
+      },
+    ];
   }
 
   async resolveApproval(
@@ -67,8 +168,8 @@ export class MockDataAdapter implements INodeDeckAdapter {
     return {
       ok: true,
       message: approved
-        ? 'Aprobación simulada en Mock Mode.'
-        : 'Acción rechazada en Mock Mode.',
+        ? 'Aprobación simulada en Mock.'
+        : 'Acción rechazada en Mock.',
     };
   }
 
@@ -93,22 +194,22 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
     if (action === 'delete_idea' && ideaId) {
       await this.deleteIdea(ideaId);
-      return { ok: true, message: 'Idea revertida en Mock Mode.' };
+      return { ok: true, message: 'Idea revertida.' };
     }
     if ((action === 'stop_service' || action === 'start_service') && serviceId) {
       await this.controlService(
         serviceId,
         action === 'stop_service' ? 'stop' : 'start'
       );
-      return { ok: true, message: 'Cambio de servicio revertido.' };
+      return { ok: true, message: 'Servicio revertido.' };
     }
     if (action === 'delete_service' && serviceId) {
       this.state.services = this.state.services.filter(
         (svc) => svc.id !== serviceId
       );
-      return { ok: true, message: 'Script registrado eliminado.' };
+      return { ok: true, message: 'Script eliminado.' };
     }
-    return { ok: false, message: 'Acción de deshacer no soportada.' };
+    return { ok: false, message: 'Acción no soportada.' };
   }
 
   async toggleIdleGuard(): Promise<IdleGuardState> {
@@ -151,7 +252,7 @@ export class MockDataAdapter implements INodeDeckAdapter {
       target.uptimeSeconds = 1;
       target.logs = [
         ...target.logs,
-        `[${stamp}] Reinicio limpio completado (PID ${target.pid})`,
+        `[${stamp}] Reinicio limpio (PID ${target.pid})`,
       ];
     }
 
@@ -193,8 +294,8 @@ export class MockDataAdapter implements INodeDeckAdapter {
       logs: [
         `[${nowTimeLabel()}] Registrado en nodedeck.manifest.json`,
         payload.autoStart
-          ? `[${nowTimeLabel()}] Auto-inicio habilitado: proceso activo`
-          : `[${nowTimeLabel()}] Listo para iniciar manualmente`,
+          ? `[${nowTimeLabel()}] Auto-inicio habilitado`
+          : `[${nowTimeLabel()}] Listo para iniciar`,
       ],
     };
 
@@ -222,18 +323,67 @@ export class MockDataAdapter implements INodeDeckAdapter {
     return deepClone(this.state.mcpServers);
   }
 
+  async rescanMcp(): Promise<McpStatusResponse> {
+    return {
+      servers: deepClone(this.state.mcpServers),
+      profiles: deepClone(this.state.mcpProfiles),
+      mcpDirectory: this.state.settings?.mcpDirectory,
+      switchScript: this.state.settings?.mcpSwitchScript,
+      configPath: this.state.settings?.mcpClientConfigPath,
+    };
+  }
+
+  async createMcpProfile(
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]> {
+    const cleanLabel = label.trim();
+    const baseId = slugifyScriptId(cleanLabel) || 'perfil';
+    const id = this.state.mcpProfiles.some((p) => p.id === baseId)
+      ? `${baseId}-${Date.now().toString().slice(-3)}`
+      : baseId;
+    const created: McpProfile = {
+      id,
+      label: cleanLabel,
+      description: description.trim(),
+      serverIds: [...serverIds],
+    };
+    this.state.mcpProfiles = [...this.state.mcpProfiles, created];
+    return deepClone(this.state.mcpProfiles);
+  }
+
+  async updateMcpProfile(
+    profileId: string,
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]> {
+    this.state.mcpProfiles = this.state.mcpProfiles.map((p) =>
+      p.id === profileId
+        ? { ...p, label: label.trim(), description: description.trim(), serverIds: [...serverIds] }
+        : p
+    );
+    return deepClone(this.state.mcpProfiles);
+  }
+
+  async deleteMcpProfile(profileId: string): Promise<McpProfile[]> {
+    this.state.mcpProfiles = this.state.mcpProfiles.filter((p) => p.id !== profileId);
+    return deepClone(this.state.mcpProfiles);
+  }
+
   async safeRestartClient(): Promise<ActionResult> {
     if (this.state.agents.activeAgentsCount > 0) {
       return {
         ok: false,
-        message: `Bloqueado: ${this.state.agents.activeAgentsCount} agente activo. Detén la sesión para reiniciar.`,
+        message: `Bloqueado: ${this.state.agents.activeAgentsCount} agente activo.`,
       };
     }
 
     const enabledCount = this.state.mcpServers.filter((s) => s.enabled).length;
     return {
       ok: true,
-      message: `Cliente reiniciado con ${enabledCount} servidores MCP activos.`,
+      message: `Cliente reiniciado (${enabledCount} MCP activos).`,
     };
   }
 
@@ -247,14 +397,11 @@ export class MockDataAdapter implements INodeDeckAdapter {
         {
           id: `adv-${Date.now()}`,
           severity: safeCount > 0 ? 'warn' : 'ok',
-          title:
-            safeCount > 0
-              ? 'Reinicio de cliente retenido'
-              : 'Reinicio de cliente disponible',
+          title: safeCount > 0 ? 'Reinicio retenido' : 'Reinicio disponible',
           detail:
             safeCount > 0
-              ? `Hay ${safeCount} agente activo. Espera a que termine antes de reiniciar.`
-              : 'Sin sesiones activas. Puedes reiniciar el cliente MCP.',
+              ? `${safeCount} agente activo.`
+              : 'Sin sesiones activas.',
           timestamp: nowTimeLabel(),
         },
         ...this.state.agents.advisorFeed.slice(0, 4),
@@ -273,10 +420,10 @@ export class MockDataAdapter implements INodeDeckAdapter {
     }
 
     const labels: Record<ProjectActionType, string> = {
-      'open-folder': `Explorador abierto en ${project.fullPath}`,
-      terminal: `Terminal iniciada en ${project.name} (${project.gitBranch})`,
-      ide: `IDE abierto para ${project.name}`,
-      'run-dev': `Servidor dev lanzado para ${project.name}`,
+      'open-folder': `Carpeta abierta: ${project.name}`,
+      terminal: `Terminal: ${project.name}`,
+      ide: `IDE abierto: ${project.name}`,
+      'run-dev': `Dev iniciado: ${project.name}`,
     };
 
     if (action === 'run-dev' && project.activePort === null) {
@@ -297,7 +444,11 @@ export class MockDataAdapter implements INodeDeckAdapter {
       status: 'running' | 'completed';
       routingSummary: string;
       progress: [number, number, number];
-      statuses: ['running' | 'verifying' | 'completed', 'idle' | 'running' | 'verifying' | 'completed', 'idle' | 'running' | 'verifying' | 'completed'];
+      statuses: [
+        'running' | 'verifying' | 'completed',
+        'idle' | 'running' | 'verifying' | 'completed',
+        'idle' | 'running' | 'verifying' | 'completed',
+      ];
       tokens: [number, number, number];
       event?: { actor: string; action: string; filePath?: string };
       advisor?: { severity: 'ok' | 'warn' | 'info'; title: string; detail: string };
@@ -307,18 +458,13 @@ export class MockDataAdapter implements INodeDeckAdapter {
         files: 2,
         active: 3,
         status: 'running',
-        routingSummary: 'Bifurcando en 3 subagentes paralelos',
+        routingSummary: '3 ramas paralelas activas',
         progress: [25, 10, 5],
         statuses: ['running', 'running', 'idle'],
         tokens: [1_840, 920, 310],
         event: {
           actor: 'Orquestador',
-          action: `Nueva sesión sess-${sessionNum} iniciada`,
-        },
-        advisor: {
-          severity: 'info',
-          title: 'Plan de delegación confirmado',
-          detail: '3 ramas asignadas sin superposición de escritura.',
+          action: `Sesión sess-${sessionNum} iniciada`,
         },
       },
       {
@@ -326,14 +472,14 @@ export class MockDataAdapter implements INodeDeckAdapter {
         files: 4,
         active: 3,
         status: 'running',
-        routingSummary: 'Mapa listo · pruebas y auditoría en curso',
+        routingSummary: 'Mapa listo · pruebas en curso',
         progress: [72, 44, 28],
         statuses: ['running', 'running', 'running'],
         tokens: [4_950, 5_120, 3_480],
         event: {
           actor: 'Repo Mapper',
-          action: 'Detectados 6 endpoints REST y 5 eventos WebSocket',
-          filePath: 'src/services/BACKEND_CONTRACT.md',
+          action: 'Contratos sincronizados',
+          filePath: 'src/services/dataAdapter.ts',
         },
       },
       {
@@ -341,13 +487,13 @@ export class MockDataAdapter implements INodeDeckAdapter {
         files: 6,
         active: 2,
         status: 'running',
-        routingSummary: 'Repo Mapper completado · verificando cobertura',
+        routingSummary: 'Verificando pruebas y tipos',
         progress: [100, 80, 66],
         statuses: ['completed', 'running', 'verifying'],
         tokens: [6_610, 9_840, 6_790],
         event: {
           actor: 'Test Runner',
-          action: '14/14 pruebas unitarias aprobadas',
+          action: 'Suite unitaria aprobada',
           filePath: 'src/utils/nodedeck.test.ts',
         },
       },
@@ -356,38 +502,32 @@ export class MockDataAdapter implements INodeDeckAdapter {
         files: 8,
         active: 1,
         status: 'running',
-        routingSummary: 'Verificación final de tipos antes de cerrar',
+        routingSummary: 'Auditoría final',
         progress: [100, 100, 92],
         statuses: ['completed', 'completed', 'verifying'],
         tokens: [6_610, 12_140, 9_120],
-        event: {
-          actor: 'Code Auditor',
-          action: 'Validando cero tipos any y almacenamiento seguro',
-          filePath: 'src/services/dataAdapter.ts',
-        },
       },
       {
         elapsed: 48,
         files: 8,
         active: 0,
         status: 'completed',
-        routingSummary: 'Ejecución completada · reinicio MCP desbloqueado',
+        routingSummary: 'Completado · reinicio libre',
         progress: [100, 100, 100],
         statuses: ['completed', 'completed', 'completed'],
         tokens: [6_610, 12_140, 9_640],
         event: {
           actor: 'Orquestador',
-          action: 'Verificación completada sin errores',
+          action: 'Verificación completada',
         },
         advisor: {
           severity: 'ok',
-          title: 'Sesión verificada y cerrada',
-          detail: '0 agentes activos. El cliente MCP ya puede reiniciarse.',
+          title: 'Sesión cerrada',
+          detail: '0 agentes activos.',
         },
       },
     ];
 
-    let stepIndex = 0;
     let cancelled = false;
     const timers: ReturnType<typeof setTimeout>[] = [];
 
@@ -398,9 +538,9 @@ export class MockDataAdapter implements INodeDeckAdapter {
 
       const nextSubagents = this.state.agents.subagents.map((sub, i) => ({
         ...sub,
-        status: step.statuses[i],
-        progress: step.progress[i],
-        tokens: step.tokens[i],
+        status: step.statuses[i] ?? sub.status,
+        progress: step.progress[i] ?? sub.progress,
+        tokens: step.tokens[i] ?? sub.tokens,
       }));
 
       const nextTimeline = step.event
@@ -451,7 +591,7 @@ export class MockDataAdapter implements INodeDeckAdapter {
     };
 
     applyStep(0);
-    for (stepIndex = 1; stepIndex < steps.length; stepIndex += 1) {
+    for (let stepIndex = 1; stepIndex < steps.length; stepIndex += 1) {
       const current = stepIndex;
       const timer = setTimeout(() => applyStep(current), current * 950);
       timers.push(timer);
@@ -500,6 +640,7 @@ export class MockDataAdapter implements INodeDeckAdapter {
         targetFile: classified.targetFile,
         matchedRule: classified.matchedRule,
         tags: classified.tags,
+        status: 'categorized',
         triagedByBatch: true,
       };
     });
@@ -534,7 +675,7 @@ export class MockDataAdapter implements INodeDeckAdapter {
             : track.streakDays,
         currentMilestone:
           nextCompleted >= track.totalSteps
-            ? 'Ruta completada'
+            ? 'Completado'
             : track.milestones[nextMilestoneIndex] ?? track.currentMilestone,
       };
     });
@@ -547,8 +688,8 @@ export class MockDataAdapter implements INodeDeckAdapter {
     totalSteps: number
   ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
     const cleanName = name.trim();
-    const cleanMilestone = firstMilestone.trim() || 'Primer hito definido';
-    const clampedSteps = Math.max(3, Math.min(20, Math.floor(totalSteps || 8)));
+    const cleanMilestone = firstMilestone.trim() || 'Primer hito';
+    const clampedSteps = Math.max(1, Math.min(30, Math.floor(totalSteps || 8)));
     const id = `track-${slugifyScriptId(cleanName)}-${Date.now().toString().slice(-3)}`;
 
     const created: CareerTrack = {
@@ -566,6 +707,53 @@ export class MockDataAdapter implements INodeDeckAdapter {
     return {
       tracks: deepClone(this.state.careerTracks),
       activeId: id,
+    };
+  }
+
+  async updateCareerTrack(
+    trackId: string,
+    patch: UpdateCareerTrackPayload
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
+    this.state.careerTracks = this.state.careerTracks.map((track) => {
+      if (track.id !== trackId) return track;
+      const nextTotal =
+        patch.totalSteps !== undefined
+          ? Math.max(1, Math.min(30, Math.floor(patch.totalSteps)))
+          : track.totalSteps;
+      const nextCompleted =
+        patch.completedSteps !== undefined
+          ? Math.max(0, Math.min(nextTotal, Math.floor(patch.completedSteps)))
+          : Math.min(track.completedSteps, nextTotal);
+      const nextMilestone =
+        patch.currentMilestone !== undefined && patch.currentMilestone.trim()
+          ? patch.currentMilestone.trim()
+          : track.currentMilestone;
+      return {
+        ...track,
+        name: patch.name !== undefined && patch.name.trim() ? patch.name.trim() : track.name,
+        totalSteps: nextTotal,
+        completedSteps: nextCompleted,
+        currentMilestone: nextMilestone,
+      };
+    });
+    return {
+      tracks: deepClone(this.state.careerTracks),
+      activeId: this.state.activeCareerTrackId,
+    };
+  }
+
+  async deleteCareerTrack(
+    trackId: string
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
+    this.state.careerTracks = this.state.careerTracks.filter(
+      (track) => track.id !== trackId
+    );
+    if (this.state.activeCareerTrackId === trackId) {
+      this.state.activeCareerTrackId = this.state.careerTracks[0]?.id ?? '';
+    }
+    return {
+      tracks: deepClone(this.state.careerTracks),
+      activeId: this.state.activeCareerTrackId,
     };
   }
 }
@@ -599,7 +787,7 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
         signal: controller.signal,
       });
       if (!response.ok) {
-        let detail = `Error del backend (HTTP ${response.status})`;
+        let detail = `Error HTTP ${response.status}`;
         try {
           const errBody = (await response.json()) as {
             detail?: string | Array<{ msg?: string }>;
@@ -613,14 +801,14 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
             detail = errBody.message.trim();
           }
         } catch {
-          // Keep HTTP status fallback message
+          // Keep HTTP status fallback
         }
         throw new Error(detail);
       }
       return (await response.json()) as T;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('Tiempo de espera agotado al conectar con 127.0.0.1:8765.');
+        throw new Error('Timeout conectando con 127.0.0.1:8765.');
       }
       throw err;
     } finally {
@@ -630,6 +818,26 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
 
   async getInitialSnapshot(): Promise<NodeDeckSnapshot> {
     return this.requestJson<NodeDeckSnapshot>('/api/snapshot');
+  }
+
+  async getSettings(): Promise<RuntimeSettings> {
+    return this.requestJson<RuntimeSettings>('/api/settings');
+  }
+
+  async updateSettings(patch: Partial<RuntimeSettings>): Promise<RuntimeSettings> {
+    return this.requestJson<RuntimeSettings>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async validateSettingsPaths(
+    candidate?: Partial<RuntimeSettings>
+  ): Promise<PathValidationItem[]> {
+    return this.requestJson<PathValidationItem[]>('/api/settings/validate', {
+      method: 'POST',
+      body: candidate ? JSON.stringify(candidate) : undefined,
+    });
   }
 
   subscribeEvents(
@@ -681,7 +889,7 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
               }
             })
             .catch(() => {
-              // Initial WS snapshot frame will still arrive from server
+              // Initial WS snapshot frame will still arrive
             });
         }
       };
@@ -699,7 +907,7 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
       };
 
       ws.onerror = () => {
-        // Let onclose drive exponential backoff cleanly
+        // Driven by onclose
       };
 
       ws.onclose = () => {
@@ -739,9 +947,7 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     });
     return {
       ok: true,
-      message: res.approved
-        ? 'Acción de agente aprobada.'
-        : 'Acción de agente rechazada.',
+      message: res.approved ? 'Acción aprobada.' : 'Acción rechazada.',
     };
   }
 
@@ -796,6 +1002,45 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     return this.requestJson<McpServer[]>(
       `/api/mcp/profiles/${encodeURIComponent(profileId)}/apply`,
       { method: 'POST' }
+    );
+  }
+
+  async rescanMcp(): Promise<McpStatusResponse> {
+    return this.requestJson<McpStatusResponse>('/api/mcp/rescan', {
+      method: 'POST',
+    });
+  }
+
+  async createMcpProfile(
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]> {
+    return this.requestJson<McpProfile[]>('/api/mcp/profiles', {
+      method: 'POST',
+      body: JSON.stringify({ label, description, serverIds }),
+    });
+  }
+
+  async updateMcpProfile(
+    profileId: string,
+    label: string,
+    description: string,
+    serverIds: string[]
+  ): Promise<McpProfile[]> {
+    return this.requestJson<McpProfile[]>(
+      `/api/mcp/profiles/${encodeURIComponent(profileId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ label, description, serverIds }),
+      }
+    );
+  }
+
+  async deleteMcpProfile(profileId: string): Promise<McpProfile[]> {
+    return this.requestJson<McpProfile[]>(
+      `/api/mcp/profiles/${encodeURIComponent(profileId)}`,
+      { method: 'DELETE' }
     );
   }
 
@@ -900,6 +1145,28 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
       }
     );
   }
+
+  async updateCareerTrack(
+    trackId: string,
+    patch: UpdateCareerTrackPayload
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
+    return this.requestJson<{ tracks: CareerTrack[]; activeId: string }>(
+      `/api/career/tracks/${encodeURIComponent(trackId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
+  }
+
+  async deleteCareerTrack(
+    trackId: string
+  ): Promise<{ tracks: CareerTrack[]; activeId: string }> {
+    return this.requestJson<{ tracks: CareerTrack[]; activeId: string }>(
+      `/api/career/tracks/${encodeURIComponent(trackId)}`,
+      { method: 'DELETE' }
+    );
+  }
 }
 
 export function canProbeLocalhostSafely(): boolean {
@@ -907,8 +1174,6 @@ export function canProbeLocalhostSafely(): boolean {
   const host = window.location.hostname;
   const isLocalHost = host === '127.0.0.1' || host === 'localhost';
   const isPyWebView = Boolean(window.pywebview?.api);
-  // Auto-probe localhost inside pywebview, local Vite dev (:5173), or backend-served UI (:8765).
-  // Skip auto-probe on HTTPS preview iframes or port 3000 preview container to keep console clean.
   return (
     isPyWebView ||
     (isLocalHost &&
@@ -923,7 +1188,6 @@ export async function probeLocalBackendHealth(
   if (typeof window === 'undefined' || typeof fetch !== 'function') {
     return false;
   }
-  // Avoid mixed-content console errors on HTTPS preview origins unless running inside pywebview.
   if (window.location.protocol === 'https:' && !window.pywebview?.api) {
     return false;
   }

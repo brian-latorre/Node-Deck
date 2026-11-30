@@ -32,8 +32,12 @@ interface ControlTabProps {
   onRegisterScript: (payload: RegisterScriptPayload) => Promise<void>;
   onToggleMcpServer: (serverId: string) => void;
   onApplyMcpProfile: (profileId: McpProfileId) => void;
+  onRescanMcp: () => void;
+  onCreateMcpProfile: (label: string, serverIds: string[]) => void;
+  onDeleteMcpProfile: (profileId: string) => void;
   onSafeRestartClient: () => void;
   onToggleSimulatedLock: () => void;
+  onOpenSettings: () => void;
 }
 
 export function ControlTab({
@@ -48,8 +52,12 @@ export function ControlTab({
   onRegisterScript,
   onToggleMcpServer,
   onApplyMcpProfile,
+  onRescanMcp,
+  onCreateMcpProfile,
+  onDeleteMcpProfile,
   onSafeRestartClient,
   onToggleSimulatedLock,
+  onOpenSettings,
 }: ControlTabProps) {
   const [modalOpen, setModalOpen] = useState(false);
 
@@ -75,8 +83,12 @@ export function ControlTab({
             connectionMode={connectionMode}
             onToggleServer={onToggleMcpServer}
             onApplyProfile={onApplyMcpProfile}
+            onRescanMcp={onRescanMcp}
+            onCreateProfile={onCreateMcpProfile}
+            onDeleteProfile={onDeleteMcpProfile}
             onSafeRestartClient={onSafeRestartClient}
             onToggleSimulatedLock={onToggleSimulatedLock}
+            onOpenSettings={onOpenSettings}
           />
         </div>
       </div>

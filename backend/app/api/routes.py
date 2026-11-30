@@ -32,8 +32,31 @@ class SelectCareerBody(BaseModel):
 
 class AddCareerTrackBody(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    firstMilestone: str = Field(default="Primer hito definido", max_length=240)
-    totalSteps: int = Field(default=8, ge=3, le=20)
+    firstMilestone: str = Field(default="Primer hito", max_length=240)
+    totalSteps: int = Field(default=8, ge=1, le=30)
+
+
+class UpdateCareerTrackBody(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    currentMilestone: Optional[str] = Field(default=None, max_length=240)
+    totalSteps: Optional[int] = Field(default=None, ge=1, le=30)
+    completedSteps: Optional[int] = Field(default=None, ge=0, le=30)
+
+
+class UpsertMcpProfileBody(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=200)
+    serverIds: list[str] = Field(default_factory=list)
+
+
+class UpdateSettingsBody(BaseModel):
+    mcpDirectory: Optional[str] = None
+    mcpSwitchScript: Optional[str] = None
+    mcpClientConfigPath: Optional[str] = None
+    transcriptPath: Optional[str] = None
+    scanRoots: Optional[list[str]] = None
+    obsidianDailyDir: Optional[str] = None
+    hideCareerBar: Optional[bool] = None
 
 
 class ResolveApprovalBody(BaseModel):
@@ -65,6 +88,34 @@ def build_api_router() -> APIRouter:
     async def get_snapshot(request: Request) -> dict[str, Any]:
         rt = _runtime(request)
         return await rt.command_bus.execute("get_snapshot", {}, actor="ui")
+
+    # ---- Runtime Settings & Path Validation ----
+    @router.get("/settings")
+    async def get_settings(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("get_settings", {}, actor="ui")
+
+    @router.put("/settings")
+    async def update_settings(
+        request: Request,
+        body: UpdateSettingsBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        patch = body.model_dump(exclude_none=True)
+        return await rt.command_bus.execute("update_settings", patch, actor="ui")
+
+    @router.post("/settings/validate")
+    async def validate_settings_paths(
+        request: Request,
+        body: Optional[UpdateSettingsBody] = None,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        candidate = body.model_dump(exclude_none=True) if body is not None else None
+        return await rt.command_bus.execute(
+            "validate_settings_paths",
+            {"candidate": candidate},
+            actor="ui",
+        )
 
     # ---- Desktop Window Wake (Single-Instance Guard) ----
     @router.post("/window/focus")
@@ -160,6 +211,11 @@ def build_api_router() -> APIRouter:
         rt = _runtime(request)
         return await rt.command_bus.execute("get_mcp_status", {}, actor="ui")
 
+    @router.post("/mcp/rescan")
+    async def rescan_mcp(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("rescan_mcp", {}, actor="ui")
+
     @router.post("/mcp/servers/{server_id}/toggle")
     async def toggle_mcp_server(
         request: Request,
@@ -170,6 +226,63 @@ def build_api_router() -> APIRouter:
             return await rt.command_bus.execute(
                 "update_mcp_config",
                 {"mode": "toggle_server", "server_id": server_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/mcp/profiles")
+    async def create_mcp_profile(
+        request: Request,
+        body: UpsertMcpProfileBody,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "create_mcp_profile",
+                {
+                    "label": body.label,
+                    "description": body.description,
+                    "server_ids": body.serverIds,
+                },
+                actor="ui",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/mcp/profiles/{profile_id}")
+    async def update_mcp_profile(
+        request: Request,
+        profile_id: str,
+        body: UpsertMcpProfileBody,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "update_mcp_profile",
+                {
+                    "profile_id": profile_id,
+                    "label": body.label,
+                    "description": body.description,
+                    "server_ids": body.serverIds,
+                },
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/mcp/profiles/{profile_id}")
+    async def delete_mcp_profile(
+        request: Request,
+        profile_id: str,
+    ) -> list[dict[str, Any]]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "delete_mcp_profile",
+                {"profile_id": profile_id},
                 actor="ui",
             )
         except KeyError as exc:
@@ -275,7 +388,7 @@ def build_api_router() -> APIRouter:
         rt = _runtime(request)
         return await rt.command_bus.execute("batch_triage_inbox", {}, actor="ui")
 
-    # ---- Career & Tech Radar ----
+    # ---- Career & Focus Tracks ----
     @router.post("/career/select")
     async def select_career_track(
         request: Request,
@@ -325,6 +438,45 @@ def build_api_router() -> APIRouter:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/career/tracks/{track_id}")
+    async def update_career_track(
+        request: Request,
+        track_id: str,
+        body: UpdateCareerTrackBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "update_career_track",
+                {
+                    "track_id": track_id,
+                    "name": body.name,
+                    "current_milestone": body.currentMilestone,
+                    "total_steps": body.totalSteps,
+                    "completed_steps": body.completedSteps,
+                },
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/career/tracks/{track_id}")
+    async def delete_career_track(
+        request: Request,
+        track_id: str,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        try:
+            return await rt.command_bus.execute(
+                "delete_career_track",
+                {"track_id": track_id},
+                actor="ui",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ---- Level 2 Approval Queue ----
     @router.get("/approvals")

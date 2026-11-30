@@ -16,27 +16,27 @@ export function TelemetryRow({ telemetry }: TelemetryRowProps) {
 
   return (
     <section
-      aria-label="Actividad local de logs"
+      aria-label="Telemetría local"
       className="grid grid-cols-1 md:grid-cols-3 gap-3.5"
     >
-      {/* Card 1: Weekly Local Token Trend */}
-      <article className="rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-4 flex flex-col justify-between gap-2.5">
+      {/* Card 1: Weekly Trend */}
+      <article className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-4 flex flex-col justify-between gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-[var(--nd-fg)]">
             Tendencia semanal
           </h2>
           <span
-            className="font-mono text-[10.5px] text-[var(--nd-fg-subtle)] truncate max-w-[140px]"
+            className="font-mono text-[10.5px] text-[var(--nd-fg-subtle)] truncate max-w-[130px]"
             title={telemetry.sourceFile}
           >
-            transcript.jsonl
+            JSONL
           </span>
         </div>
         <DotAreaChart data={telemetry.weeklyTrend} />
       </article>
 
-      {/* Card 2: Today's Activity */}
-      <article className="rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-4 flex flex-col justify-between gap-2">
+      {/* Card 2: Today's Metric Focus (subtle plum-rose ambient radial glow) */}
+      <article className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] nd-metric-glow p-4 flex flex-col justify-between gap-2">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-[var(--nd-fg)]">
             Actividad de hoy
@@ -64,7 +64,7 @@ export function TelemetryRow({ telemetry }: TelemetryRowProps) {
               </dd>
             </div>
             <div className="flex items-baseline justify-between gap-2 border-b border-[var(--nd-border)] pb-1.5">
-              <dt className="text-[var(--nd-fg-muted)]">Tools activos</dt>
+              <dt className="text-[var(--nd-fg-muted)]">Tools</dt>
               <dd className="font-mono font-semibold tabular-nums text-[var(--nd-fg)]">
                 {telemetry.activeToolsCount}
               </dd>
@@ -83,7 +83,7 @@ export function TelemetryRow({ telemetry }: TelemetryRowProps) {
       </article>
 
       {/* Card 3: Intraday Velocity */}
-      <article className="rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-4 flex flex-col justify-between gap-2.5">
+      <article className="rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)] p-4 flex flex-col justify-between gap-2.5">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-[var(--nd-fg)]">
             Velocidad intradía

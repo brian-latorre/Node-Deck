@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -19,7 +20,13 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import Settings
 from app.core.logging_config import configure_logging
 from app.desktop.hotkey import GlobalHotkeyListener
-from app.desktop.monitors import enable_per_monitor_dpi_awareness
+from app.desktop.monitors import (
+    MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
+    clamp_window_rect,
+    enable_per_monitor_dpi_awareness,
+    enumerate_work_areas,
+)
 from app.desktop.single_instance import SingleInstanceGuard, signal_existing_instance
 from app.desktop.tray import NodeDeckTray
 from app.desktop.window import (
@@ -61,13 +68,23 @@ class _UvicornThread:
             loop="asyncio",
         )
         self.server = uvicorn.Server(config)
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
         # Prevent uvicorn from installing signal handlers on a non-main thread.
         self.server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._thread = threading.Thread(
-            target=self.server.run,
+            target=self._run,
             name="NodeDeckUvicornThread",
             daemon=True,
         )
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.loop = loop
+        try:
+            loop.run_until_complete(self.server.serve())
+        finally:
+            loop.close()
 
     def start(self) -> None:
         self._thread.start()
@@ -127,8 +144,43 @@ def main() -> int:
 
     import webview
 
-    controller = DesktopWindowController(url=target_url)
+    runtime = app.state.runtime
+
+    def _persist_bounds(x: int, y: int, width: int, height: int) -> None:
+        loop = server_thread.loop
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                runtime.runtime_settings.save_window_bounds(x, y, width, height),
+                loop,
+            )
+
+    controller = DesktopWindowController(
+        url=target_url,
+        on_bounds_changed=_persist_bounds,
+    )
     dock = controller.compute_current_dock()
+    init_x, init_y, init_w, init_h = dock.x, dock.y, dock.width, dock.height
+
+    # Restore previously saved user window bounds if valid & visible on connected monitors.
+    if server_thread.loop is not None and not server_thread.loop.is_closed():
+        try:
+            saved_fut = asyncio.run_coroutine_threadsafe(
+                runtime.runtime_settings.load_window_bounds(),
+                server_thread.loop,
+            )
+            saved = saved_fut.result(timeout=1.5)
+            if saved is not None:
+                init_x, init_y, init_w, init_h = clamp_window_rect(
+                    saved["x"],
+                    saved["y"],
+                    saved["width"],
+                    saved["height"],
+                    enumerate_work_areas(),
+                )
+        except Exception:
+            pass
+
+    controller.set_initial_normal_bounds(init_x, init_y, init_w, init_h)
     js_api = WindowBridgeApi(controller)
 
     # Wire single-instance wake endpoint (/api/window/focus) -> native focus.
@@ -136,21 +188,21 @@ def main() -> int:
         controller.show_and_focus()
         return True
 
-    app.state.runtime.set_window_focus_callback(_on_wake_focus)
+    runtime.set_window_focus_callback(_on_wake_focus)
 
     window = webview.create_window(
         title="NodeDeck",
         url=target_url,
         js_api=js_api,
-        x=dock.x,
-        y=dock.y,
-        width=dock.width,
-        height=dock.height,
-        min_size=(820, 620),
+        x=init_x,
+        y=init_y,
+        width=init_w,
+        height=init_h,
+        min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
         frameless=True,
         easy_drag=False,
         resizable=True,
-        background_color="#0B0E14",
+        background_color="#09080C",
     )
     controller.attach_window(window)
 
@@ -166,14 +218,31 @@ def main() -> int:
         controller.destroy()
 
     def _on_closing() -> bool:
-        # Closing the window hides to tray unless full exit was requested via tray menu.
         if not shutdown_once.is_set():
             controller.hide_to_tray()
             return False
         return True
 
+    def _on_moved(x: int, y: int) -> None:
+        try:
+            w = int(getattr(window, "width", init_w))
+            h = int(getattr(window, "height", init_h))
+            controller.record_user_bounds(int(x), int(y), w, h)
+        except Exception:
+            pass
+
+    def _on_resized(width: int, height: int) -> None:
+        try:
+            x = int(getattr(window, "x", init_x))
+            y = int(getattr(window, "y", init_y))
+            controller.record_user_bounds(x, y, int(width), int(height))
+        except Exception:
+            pass
+
     try:
         window.events.closing += _on_closing
+        window.events.moved += _on_moved
+        window.events.resized += _on_resized
     except Exception:
         pass
 
@@ -187,15 +256,16 @@ def main() -> int:
     hotkey = GlobalHotkeyListener(on_trigger=controller.toggle_visibility)
 
     def _on_webview_ready() -> None:
+        controller.configure_native_frame()
         tray.start()
         hotkey.start()
         logger.info(
-            "Ventana anclada (%s) en x=%s y=%s (%sx%s)",
+            "Ventana lista en x=%s y=%s (%sx%s, estrategia base=%s)",
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             dock.strategy,
-            dock.x,
-            dock.y,
-            dock.width,
-            dock.height,
         )
 
     storage_dir = resolve_webview2_storage_dir()
@@ -210,19 +280,12 @@ def main() -> int:
         )
     finally:
         logger.info("Iniciando secuencia de cierre limpio de NodeDeck Desktop...")
-        # Stop global hotkey & system tray first so no late callbacks fire.
         if hotkey is not None:
             hotkey.stop()
         if tray is not None:
             tray.stop()
 
-        # Stop uvicorn -> triggers FastAPI lifespan shutdown:
-        # 1) Terminates ephemeral & running Service Deck child process trees via psutil
-        # 2) Stops watchdog observers & background polling loops
-        # 3) Closes SQLite cleanly
         server_thread.stop(timeout=12.0)
-
-        # Ensure native window & single-instance mutex are released.
         controller.destroy()
         guard.release()
         logger.info("NodeDeck Desktop cerrado limpiamente.")

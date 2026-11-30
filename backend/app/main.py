@@ -21,13 +21,14 @@ from app.core.event_bus import EventBus
 from app.core.logging_config import configure_logging
 from app.core.module_registry import FunctionModuleAdapter, ModuleRegistry
 from app.core.permissions import PermissionGuard
-from app.mcp_server.server import NodeDeckMcpToolkit, build_fastmcp_server
+from app.mcp_server.server import build_fastmcp_server
 from app.modules.agents_watcher import AgentsWatcher
 from app.modules.career import CareerManager
 from app.modules.ideas import IdeasEngine
 from app.modules.mcp_manager import McpManager
 from app.modules.scanner import ProjectScanner
 from app.modules.services import ServiceManager
+from app.modules.settings import RuntimeSettingsManager
 from app.modules.shutdown_guard import ShutdownGuard
 from app.modules.telemetry import TelemetryTracker
 
@@ -35,7 +36,7 @@ logger = logging.getLogger("nodedeck.main")
 
 
 class NodeDeckRuntime:
-    """Owns all Phase 2 backend services, database, CommandBus, and MCP layer."""
+    """Owns all backend services, SQLite database, runtime settings, CommandBus, and MCP layer."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -48,7 +49,12 @@ class NodeDeckRuntime:
             event_bus=self.event_bus,
         )
 
-        self.agents_watcher = AgentsWatcher()
+        self.runtime_settings = RuntimeSettingsManager(
+            settings=settings,
+            db=self.db,
+            event_bus=self.event_bus,
+        )
+        self.agents_watcher = AgentsWatcher(settings=settings)
         self.telemetry = TelemetryTracker(settings)
         self.services = ServiceManager(
             settings=settings,
@@ -69,6 +75,7 @@ class NodeDeckRuntime:
             settings=settings,
             event_bus=self.event_bus,
             active_agents_provider=self.agents_watcher.detect_active_agents_count,
+            db=self.db,
         )
         self.career = CareerManager(db=self.db, event_bus=self.event_bus)
         self.shutdown_guard = ShutdownGuard(
@@ -85,7 +92,7 @@ class NodeDeckRuntime:
         self.mcp_server, self.mcp_toolkit = build_fastmcp_server(self.command_bus)
 
     def _register_modules(self) -> None:
-        """Registers domain modules so future extensions plug cleanly into startup/shutdown/snapshot."""
+        """Registers domain modules in dependency order (settings first, services/scanner last)."""
 
         async def _career_snapshot() -> dict[str, Any]:
             tracks, active_track_id = await self.career.list_tracks()
@@ -97,9 +104,22 @@ class NodeDeckRuntime:
         async def _ideas_snapshot() -> dict[str, Any]:
             return {"ideas": await self.ideas.get_ideas(limit=100)}
 
-        async def _mcp_startup() -> None:
-            self.mcp_manager.initialize()
+        async def _agents_shutdown() -> None:
+            self.agents_watcher.stop_file_watcher()
 
+        # 1. RuntimeSettings MUST initialize first so persisted paths hydrate self.settings.
+        self.registry.register(
+            FunctionModuleAdapter(
+                module_id="runtime_settings",
+                on_startup=self.runtime_settings.initialize,
+                snapshot_fn=lambda: {
+                    "settings": self.runtime_settings.get_settings(),
+                    "hideCareerBar": bool(
+                        self.runtime_settings.get_settings().get("hideCareerBar", False)
+                    ),
+                },
+            )
+        )
         self.registry.register(
             FunctionModuleAdapter(
                 module_id="career",
@@ -117,7 +137,7 @@ class NodeDeckRuntime:
         self.registry.register(
             FunctionModuleAdapter(
                 module_id="mcp_manager",
-                on_startup=_mcp_startup,
+                on_startup=self.mcp_manager.initialize,
                 snapshot_fn=lambda: {
                     "mcpServers": self.mcp_manager.list_servers(),
                     "mcpProfiles": self.mcp_manager.list_profiles(),
@@ -139,11 +159,11 @@ class NodeDeckRuntime:
         self.registry.register(
             FunctionModuleAdapter(
                 module_id="agents_watcher",
+                on_shutdown=_agents_shutdown,
                 snapshot_fn=lambda: {"agents": self.agents_watcher.get_state()},
             )
         )
-        # Services & scanner registered last so reverse shutdown stops child processes
-        # and manifest watchers first.
+        # Services & scanner registered last so reverse shutdown stops child processes first.
         self.registry.register(
             FunctionModuleAdapter(
                 module_id="services",
@@ -178,6 +198,16 @@ class NodeDeckRuntime:
         # ---- Level 0: Read-Only ----
         self.command_bus.register("get_snapshot", lambda _: self.build_snapshot())
         self.command_bus.register(
+            "get_settings",
+            self._async_wrap(lambda _: self.runtime_settings.get_settings()),
+        )
+        self.command_bus.register(
+            "validate_settings_paths",
+            self._async_wrap(
+                lambda p: self.runtime_settings.validate_paths(p.get("candidate"))
+            ),
+        )
+        self.command_bus.register(
             "list_services",
             self._async_wrap(lambda _: self.services.list_services()),
         )
@@ -210,6 +240,7 @@ class NodeDeckRuntime:
             "get_mcp_status",
             self._async_wrap(lambda _: self.mcp_manager.get_status()),
         )
+        self.command_bus.register("rescan_mcp", self._handle_rescan_mcp)
         self.command_bus.register(
             "get_telemetry_summary",
             self._async_wrap(lambda _: self.telemetry.poll()),
@@ -288,6 +319,41 @@ class NodeDeckRuntime:
             ),
         )
         self.command_bus.register(
+            "update_career_track",
+            lambda p: self.career.update_track(
+                str(p["track_id"]),
+                name=p.get("name"),
+                current_milestone=p.get("current_milestone"),
+                total_steps=p.get("total_steps"),
+                completed_steps=p.get("completed_steps"),
+            ),
+        )
+        self.command_bus.register(
+            "delete_career_track",
+            lambda p: self.career.delete_track(str(p["track_id"])),
+        )
+        self.command_bus.register(
+            "create_mcp_profile",
+            lambda p: self.mcp_manager.create_profile(
+                label=str(p["label"]),
+                description=str(p.get("description", "")),
+                server_ids=list(p.get("server_ids", [])),
+            ),
+        )
+        self.command_bus.register(
+            "update_mcp_profile",
+            lambda p: self.mcp_manager.update_profile(
+                profile_id=str(p["profile_id"]),
+                label=str(p["label"]),
+                description=str(p.get("description", "")),
+                server_ids=list(p.get("server_ids", [])),
+            ),
+        )
+        self.command_bus.register(
+            "delete_mcp_profile",
+            lambda p: self.mcp_manager.delete_profile(str(p["profile_id"])),
+        )
+        self.command_bus.register(
             "run_project_action",
             self._async_wrap(
                 lambda p: self.scanner.run_safe_action(
@@ -297,6 +363,10 @@ class NodeDeckRuntime:
         )
 
         # ---- Level 2: Explicit Approval when actor == "agent" ----
+        self.command_bus.register(
+            "update_settings",
+            self._handle_update_settings,
+        )
         self.command_bus.register(
             "restart_ai_client",
             lambda _: self.mcp_manager.safe_restart_client(),
@@ -325,6 +395,41 @@ class NodeDeckRuntime:
         tracks, active_id = await self.career.list_tracks()
         return {"tracks": tracks, "activeTrackId": active_id}
 
+    async def _handle_rescan_mcp(self, _: dict[str, Any]) -> dict[str, Any]:
+        self.mcp_manager.rescan()
+        status = self.mcp_manager.get_status()
+        await self.event_bus.publish(
+            "mcp_updated",
+            {
+                "mcpServers": status["servers"],
+                "mcpProfiles": status["profiles"],
+            },
+        )
+        return status
+
+    async def _handle_update_settings(self, params: dict[str, Any]) -> dict[str, Any]:
+        updated = await self.runtime_settings.update_settings(params)
+        if any(
+            k in params
+            for k in ("mcpDirectory", "mcpSwitchScript", "mcpClientConfigPath")
+        ):
+            self.mcp_manager.rescan()
+            await self.event_bus.publish(
+                "mcp_updated",
+                {
+                    "mcpServers": self.mcp_manager.list_servers(),
+                    "mcpProfiles": self.mcp_manager.list_profiles(),
+                },
+            )
+        if "scanRoots" in params:
+            await self.scanner.scan()
+            self.agents_watcher.start_file_watcher()
+        if "transcriptPath" in params:
+            await self.event_bus.publish(
+                "telemetry_updated", {"telemetry": self.telemetry.poll()}
+            )
+        return updated
+
     async def _handle_update_mcp_config(
         self, params: dict[str, Any]
     ) -> list[dict[str, Any]]:
@@ -348,15 +453,18 @@ class NodeDeckRuntime:
         return snapshot
 
     async def _background_poll_loop(self) -> None:
-        last_agents_count: Optional[int] = None
+        last_agents_signature: Optional[tuple[int, int]] = None
         last_today_tokens: Optional[int] = None
         try:
             while True:
                 await asyncio.sleep(5.0)
                 agents_state = self.agents_watcher.get_state()
-                current_count = int(agents_state.get("activeAgentsCount", 0))
-                if last_agents_count is None or current_count != last_agents_count:
-                    last_agents_count = current_count
+                sig = (
+                    int(agents_state.get("activeAgentsCount", 0)),
+                    len(agents_state.get("recentFiles", [])),
+                )
+                if last_agents_signature is None or sig != last_agents_signature:
+                    last_agents_signature = sig
                     await self.event_bus.publish(
                         "agent_tick", {"agents": agents_state}
                     )
@@ -377,15 +485,13 @@ class NodeDeckRuntime:
         await self.registry.startup_all()
         if start_watchers:
             self.services.start_manifest_watcher()
+            self.agents_watcher.start_file_watcher()
             self._poll_task = asyncio.create_task(self._background_poll_loop())
 
     async def shutdown(self) -> None:
         logger.info("Ejecutando cierre ordenado de NodeDeckRuntime...")
-        # 1 & 2. Shutdown registered modules (services terminates ephemeral processes
-        # and stops watchdog observers cleanly).
         await self.registry.shutdown_all(timeout_per_module=8.0)
 
-        # 2b. Stop background polling task.
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -394,7 +500,6 @@ class NodeDeckRuntime:
                 pass
             self._poll_task = None
 
-        # 3. Close SQLite database cleanly.
         await self.db.close()
         logger.info("NodeDeckRuntime detenido correctamente.")
 
@@ -491,7 +596,6 @@ def create_app(
     app.include_router(build_api_router())
     app.include_router(build_ws_router())
 
-    # Mount FastMCP SSE app at /mcp when available in installed mcp version.
     sse_factory = getattr(runtime.mcp_server, "sse_app", None)
     if callable(sse_factory):
         app.mount("/mcp", sse_factory())
@@ -508,7 +612,6 @@ app = create_app()
 if __name__ == "__main__":
     configure_logging(console=True)
     cfg = Settings()
-    # Strictly bind to loopback 127.0.0.1 (never 0.0.0.0).
     uvicorn.run(
         "app.main:app",
         host="127.0.0.1",

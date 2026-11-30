@@ -25,13 +25,16 @@ class Settings(BaseSettings):
 
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8765)
-    version: str = Field(default="0.4.0")
+    version: str = Field(default="0.4.5")
 
     scan_roots: List[str] = Field(default_factory=lambda: list(DEFAULT_SCAN_ROOTS))
     db_path: Path = Field(default=Path("backend/data/nodedeck.db"))
     transcript_path: Optional[Path] = Field(default=None)
     obsidian_daily_dir: Optional[Path] = Field(default=None)
     mcp_config_path: Path = Field(default=Path("backend/data/mcp_config.json"))
+    mcp_directory: Optional[Path] = Field(default=None)
+    mcp_switch_script: Optional[Path] = Field(default=None)
+    mcp_client_config_path: Optional[Path] = Field(default=None)
     dist_dir: Optional[Path] = Field(default=None)
 
     approval_timeout_seconds: float = Field(default=30.0)
@@ -59,7 +62,15 @@ class Settings(BaseSettings):
             return [str(item).strip() for item in value if str(item).strip()]
         return list(DEFAULT_SCAN_ROOTS)
 
-    @field_validator("transcript_path", "obsidian_daily_dir", "dist_dir", mode="before")
+    @field_validator(
+        "transcript_path",
+        "obsidian_daily_dir",
+        "dist_dir",
+        "mcp_directory",
+        "mcp_switch_script",
+        "mcp_client_config_path",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> Optional[Path]:
         if value is None:

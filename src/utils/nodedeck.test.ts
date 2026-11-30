@@ -170,3 +170,49 @@ test('MockDataAdapter enforces safe client restart lock, batch triage, logs, and
     0
   );
 });
+
+test('Phase 4.5: Ideas context export, settings, MCP profiles, and flexible Career CRUD', async () => {
+  const { buildIdeasContextMarkdown } = await import('./ideasExport');
+  const adapter = new MockDataAdapter();
+  const initial = await adapter.getInitialSnapshot();
+
+  const md = buildIdeasContextMarkdown(
+    initial.ideas.filter((n) => n.targetFile === 'minecraft.md'),
+    'minecraft'
+  );
+  assert.match(md, /# NodeDeck Ideas \(#minecraft\)/);
+  assert.match(md, /python backend\/scripts\/query_ideas\.py --tag minecraft/);
+
+  const updatedSettings = await adapter.updateSettings({
+    mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+    hideCareerBar: true,
+  });
+  assert.equal(updatedSettings.hideCareerBar, true);
+  const validation = await adapter.validateSettingsPaths(updatedSettings);
+  assert.ok(validation.some((item) => item.key === 'mcpDirectory' && item.status === 'ok'));
+
+  const profiles = await adapter.createMcpProfile('Blender 3D', 'Escenas', ['filesystem']);
+  const createdProfile = profiles.find((p) => p.label === 'Blender 3D');
+  assert.ok(createdProfile);
+  const afterDelProfiles = await adapter.deleteMcpProfile(createdProfile.id);
+  assert.ok(!afterDelProfiles.some((p) => p.id === createdProfile.id));
+
+  // Flexible Career CRUD: edit and delete all tracks
+  const firstTrack = initial.careerTracks[0];
+  const edited = await adapter.updateCareerTrack(firstTrack.id, {
+    name: 'Python Async',
+    totalSteps: 12,
+    completedSteps: 4,
+  });
+  assert.equal(
+    edited.tracks.find((t) => t.id === firstTrack.id)?.name,
+    'Python Async'
+  );
+
+  let remaining = edited.tracks;
+  for (const track of [...remaining]) {
+    const res = await adapter.deleteCareerTrack(track.id);
+    remaining = res.tracks;
+  }
+  assert.equal(remaining.length, 0);
+});

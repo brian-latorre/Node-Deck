@@ -7,11 +7,14 @@ import type {
   McpProfileId,
   NavTabId,
   NodeDeckSnapshot,
+  PathValidationItem,
   PendingApproval,
   ProjectActionType,
   RegisterScriptPayload,
+  RuntimeSettings,
   ThemeMode,
   ToastMessage,
+  UpdateCareerTrackPayload,
   WsEventEnvelope,
 } from './types/nodedeck';
 import {
@@ -27,6 +30,7 @@ import { WindowTitleBar } from './components/layout/WindowTitleBar';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { ToastStack } from './components/layout/ToastStack';
 import { ApprovalBanner } from './components/layout/ApprovalBanner';
+import { SettingsDrawer } from './components/layout/SettingsDrawer';
 import { TabErrorBoundary } from './components/layout/TabErrorBoundary';
 import { CareerRadarStrip } from './modules/career/CareerRadarStrip';
 import { ControlTab } from './modules/control/ControlTab';
@@ -34,10 +38,22 @@ import { ProjectsTab } from './modules/projects/ProjectsTab';
 import { AgentsTab } from './modules/agents/AgentsTab';
 import { IdeasTab } from './modules/ideas/IdeasTab';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-
 import { isInboxIdea } from './utils/ideaRouter';
 
 const THEME_STORAGE_KEY = 'nodedeck.theme';
+
+const FALLBACK_SETTINGS: RuntimeSettings = {
+  mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+  mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
+  mcpClientConfigPath: '',
+  transcriptPath: '',
+  scanRoots: [
+    'C:\\Dev\\Development',
+    'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+  ],
+  obsidianDailyDir: '',
+  hideCareerBar: false,
+};
 
 function loadInitialTheme(): ThemeMode {
   const saved = safeGetStorage(THEME_STORAGE_KEY);
@@ -62,6 +78,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<NodeDeckSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>('control');
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [isSimulatingAgents, setIsSimulatingAgents] = useState(false);
@@ -123,7 +140,7 @@ export default function App() {
     safeSetStorage(THEME_STORAGE_KEY, theme);
   }, [theme]);
 
-  // Initial load: detect local backend only when safe, otherwise run MockDataAdapter seamlessly
+  // Initial load: detect local backend safely, otherwise run MockDataAdapter
   useEffect(() => {
     let active = true;
 
@@ -196,10 +213,27 @@ export default function App() {
             ? { ...prev, telemetry: payload.telemetry ?? prev.telemetry }
             : prev
         );
-      } else if (type === 'mcp_updated' && payload.mcpServers) {
+      } else if (type === 'mcp_updated') {
         setSnapshot((prev) =>
           prev
-            ? { ...prev, mcpServers: payload.mcpServers ?? prev.mcpServers }
+            ? {
+                ...prev,
+                mcpServers: payload.mcpServers ?? prev.mcpServers,
+                mcpProfiles: payload.mcpProfiles ?? prev.mcpProfiles,
+              }
+            : prev
+        );
+      } else if (type === 'settings_updated' && payload.settings) {
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: payload.settings,
+                hideCareerBar:
+                  payload.hideCareerBar ??
+                  payload.settings?.hideCareerBar ??
+                  prev.hideCareerBar,
+              }
             : prev
         );
       } else if (type === 'idea_added') {
@@ -266,7 +300,7 @@ export default function App() {
           );
         }
         if (payload.status === 'expired') {
-          pushToast('warn', 'Solicitud expirada (rechazada automáticamente).');
+          pushToast('warn', 'Solicitud expirada.');
         }
       } else if (type === 'agent_action_toast' && payload.summary) {
         const actor = payload.actor === 'agent' ? 'agent' : 'user';
@@ -296,6 +330,48 @@ export default function App() {
     return adapter.subscribeEvents(handleEvent, handleConnectionChange);
   }, [adapter, pushToast]);
 
+  const handleSaveSettings = useCallback(
+    async (patch: Partial<RuntimeSettings>) => {
+      try {
+        const updated = await adapter.updateSettings(patch);
+        const refreshed = await adapter.getInitialSnapshot();
+        setSnapshot({
+          ...refreshed,
+          settings: updated,
+          hideCareerBar: updated.hideCareerBar,
+        });
+        pushToast('success', 'Ajustes guardados.');
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudieron guardar los ajustes.')
+        );
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleValidateSettings = useCallback(
+    async (
+      candidate: Partial<RuntimeSettings>
+    ): Promise<PathValidationItem[]> => {
+      try {
+        return await adapter.validateSettingsPaths(candidate);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'Error al validar rutas.')
+        );
+        return [];
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleHideCareerBar = useCallback(async () => {
+    await handleSaveSettings({ hideCareerBar: true });
+  }, [handleSaveSettings]);
+
   const handleResolveApproval = useCallback(
     async (approvalId: string, approved: boolean) => {
       try {
@@ -307,7 +383,7 @@ export default function App() {
       } catch (err) {
         pushToast(
           'error',
-          formatErrorMessage(err, 'No se pudo resolver la solicitud.')
+          formatErrorMessage(err, 'Error al resolver solicitud.')
         );
       }
     },
@@ -319,7 +395,7 @@ export default function App() {
       setPendingApprovals((prev) =>
         prev.filter((item) => item.id !== approvalId)
       );
-      pushToast('warn', 'Expirada (rechazada).');
+      pushToast('warn', 'Expirada.');
     },
     [pushToast]
   );
@@ -334,7 +410,7 @@ export default function App() {
       } catch (err) {
         pushToast(
           'error',
-          formatErrorMessage(err, 'No se pudo deshacer la acción.')
+          formatErrorMessage(err, 'No se pudo revertir.')
         );
       }
     },
@@ -367,15 +443,12 @@ export default function App() {
           checking: false,
           lastCheckedAt: checkedAt,
         }));
-        pushToast('success', 'Conectado al backend local en 127.0.0.1:8765.');
+        pushToast('success', 'Conectado a 127.0.0.1:8765.');
         return;
       } catch (err) {
         pushToast(
           'error',
-          formatErrorMessage(
-            err,
-            'Error al cargar estado inicial desde 127.0.0.1:8765.'
-          )
+          formatErrorMessage(err, 'Error cargando estado local.')
         );
       }
     }
@@ -388,10 +461,7 @@ export default function App() {
       checking: false,
       lastCheckedAt: checkedAt,
     }));
-    pushToast(
-      'info',
-      '127.0.0.1:8765 no responde. Activo en Mock Mode local.'
-    );
+    pushToast('info', 'Backend local inactivo. Modo Mock activo.');
   }, [pushToast]);
 
   const handleToggleIdleGuard = useCallback(async () => {
@@ -400,15 +470,10 @@ export default function App() {
       setSnapshot((prev) => (prev ? { ...prev, idleGuard: next } : prev));
       pushToast(
         next.armed ? 'warn' : 'info',
-        next.armed
-          ? `Guardia armada: apagará tras ${next.timeoutSeconds}s sin actividad.`
-          : 'Guardia de inactividad desactivada.'
+        next.armed ? `Guardia armada (${next.timeoutSeconds}s).` : 'Guardia inactiva.'
       );
     } catch (err) {
-      pushToast(
-        'error',
-        formatErrorMessage(err, 'No se pudo cambiar la guardia de apagado.')
-      );
+      pushToast('error', formatErrorMessage(err, 'Error en guardia.'));
     }
   }, [adapter, pushToast]);
 
@@ -442,10 +507,7 @@ export default function App() {
               : 'reiniciado';
         pushToast('success', `${updated.name} ${verb}.`);
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo ejecutar el control del servicio.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error en servicio.'));
       }
     },
     [adapter, pushToast]
@@ -473,15 +535,9 @@ export default function App() {
               }
             : prev
         );
-        pushToast(
-          'success',
-          `${created.name} agregado al panel y al manifiesto.`
-        );
+        pushToast('success', `${created.name} registrado.`);
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo registrar el script.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al registrar.'));
         throw err;
       }
     },
@@ -494,10 +550,7 @@ export default function App() {
         const servers = await adapter.toggleMcpServer(serverId);
         setSnapshot((prev) => (prev ? { ...prev, mcpServers: servers } : prev));
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo actualizar el servidor MCP.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error MCP.'));
       }
     },
     [adapter, pushToast]
@@ -511,15 +564,56 @@ export default function App() {
         const label =
           snapshot?.mcpProfiles.find((p) => p.id === profileId)?.label ??
           profileId;
-        pushToast('info', `Perfil MCP "${label}" aplicado.`);
+        pushToast('info', `Perfil "${label}" aplicado.`);
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo aplicar el perfil MCP.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al aplicar perfil.'));
       }
     },
     [adapter, snapshot?.mcpProfiles, pushToast]
+  );
+
+  const handleRescanMcp = useCallback(async () => {
+    try {
+      const status = await adapter.rescanMcp();
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              mcpServers: status.servers,
+              mcpProfiles: status.profiles,
+            }
+          : prev
+      );
+      pushToast('info', `${status.servers.length} servidores MCP detectados.`);
+    } catch (err) {
+      pushToast('error', formatErrorMessage(err, 'Error al reescanear MCP.'));
+    }
+  }, [adapter, pushToast]);
+
+  const handleCreateMcpProfile = useCallback(
+    async (label: string, serverIds: string[]) => {
+      try {
+        const profiles = await adapter.createMcpProfile(label, '', serverIds);
+        setSnapshot((prev) => (prev ? { ...prev, mcpProfiles: profiles } : prev));
+        pushToast('success', `Perfil "${label}" creado.`);
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al crear perfil.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleDeleteMcpProfile = useCallback(
+    async (profileId: string) => {
+      try {
+        const profiles = await adapter.deleteMcpProfile(profileId);
+        setSnapshot((prev) => (prev ? { ...prev, mcpProfiles: profiles } : prev));
+        pushToast('info', 'Perfil eliminado.');
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al eliminar perfil.'));
+      }
+    },
+    [adapter, pushToast]
   );
 
   const handleSafeRestartClient = useCallback(async () => {
@@ -527,10 +621,7 @@ export default function App() {
       const result = await adapter.safeRestartClient();
       pushToast(result.ok ? 'success' : 'warn', result.message);
     } catch (err) {
-      pushToast(
-        'error',
-        formatErrorMessage(err, 'No se pudo reiniciar el cliente MCP.')
-      );
+      pushToast('error', formatErrorMessage(err, 'Error al reiniciar cliente.'));
     }
   }, [adapter, pushToast]);
 
@@ -541,17 +632,8 @@ export default function App() {
         currentCount > 0 ? 0 : 1
       );
       setSnapshot((prev) => (prev ? { ...prev, agents: nextAgents } : prev));
-      pushToast(
-        'info',
-        nextAgents.activeAgentsCount > 0
-          ? 'Agente simulado activo: reinicio MCP bloqueado.'
-          : 'Agentes simulados detenidos: reinicio MCP liberado.'
-      );
     } catch (err) {
-      pushToast(
-        'error',
-        formatErrorMessage(err, 'No se pudo cambiar el estado simulado.')
-      );
+      pushToast('error', formatErrorMessage(err, 'Error en simulación.'));
     }
   }, [adapter, snapshot?.agents.activeAgentsCount, pushToast]);
 
@@ -567,10 +649,7 @@ export default function App() {
         }
         pushToast(result.ok ? 'success' : 'error', result.message);
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo ejecutar la acción del proyecto.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error en proyecto.'));
       }
     },
     [adapter, pushToast]
@@ -579,13 +658,12 @@ export default function App() {
   const handleSimulateAgents = useCallback(() => {
     stopSimulationRef.current?.();
     setIsSimulatingAgents(true);
-    pushToast('info', 'Simulación multiagente iniciada.');
 
     const cancel = adapter.triggerAgentSimulation((nextAgents) => {
       setSnapshot((prev) => (prev ? { ...prev, agents: nextAgents } : prev));
       if (nextAgents.status === 'completed') {
         setIsSimulatingAgents(false);
-        pushToast('success', 'Sesión de agentes completada.');
+        pushToast('success', 'Simulación completada.');
       }
     });
     stopSimulationRef.current = cancel;
@@ -607,13 +685,10 @@ export default function App() {
             : prev
         );
         const tagSummary = created.tags.map((t) => `#${t}`).join(' ');
-        pushToast('success', `Idea guardada (${tagSummary || 'inbox'}).`);
+        pushToast('success', `Guardada (${tagSummary || 'inbox'}).`);
         return created;
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo guardar la idea.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al guardar idea.'));
         throw err;
       }
     },
@@ -625,12 +700,8 @@ export default function App() {
       try {
         const remaining = await adapter.deleteIdea(ideaId);
         setSnapshot((prev) => (prev ? { ...prev, ideas: remaining } : prev));
-        pushToast('info', 'Idea eliminada.');
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo eliminar la idea.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al eliminar idea.'));
       }
     },
     [adapter, pushToast]
@@ -642,15 +713,9 @@ export default function App() {
       setSnapshot((prev) =>
         prev ? { ...prev, ideas: result.updatedIdeas } : prev
       );
-      pushToast(
-        'success',
-        `${result.movedCount} notas clasificadas desde inbox.`
-      );
+      pushToast('success', `${result.movedCount} notas clasificadas.`);
     } catch (err) {
-      pushToast(
-        'error',
-        formatErrorMessage(err, 'No se pudo clasificar el inbox.')
-      );
+      pushToast('error', formatErrorMessage(err, 'Error al clasificar inbox.'));
     }
   }, [adapter, pushToast]);
 
@@ -662,10 +727,7 @@ export default function App() {
           prev ? { ...prev, activeCareerTrackId: activeId } : prev
         );
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo seleccionar la ruta.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al seleccionar ruta.'));
       }
     },
     [adapter, pushToast]
@@ -678,12 +740,9 @@ export default function App() {
         setSnapshot((prev) =>
           prev ? { ...prev, careerTracks: tracks } : prev
         );
-        pushToast('success', 'Avance registrado en la ruta activa.');
+        pushToast('success', '+1 hito registrado.');
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo registrar el avance.')
-        );
+        pushToast('error', formatErrorMessage(err, 'Error al avanzar hito.'));
       }
     },
     [adapter, pushToast]
@@ -708,10 +767,49 @@ export default function App() {
         );
         pushToast('success', `Ruta "${name}" creada.`);
       } catch (err) {
-        pushToast(
-          'error',
-          formatErrorMessage(err, 'No se pudo crear la ruta.')
+        pushToast('error', formatErrorMessage(err, 'Error al crear ruta.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleUpdateCareerTrack = useCallback(
+    async (trackId: string, patch: UpdateCareerTrackPayload) => {
+      try {
+        const res = await adapter.updateCareerTrack(trackId, patch);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                careerTracks: res.tracks,
+                activeCareerTrackId: res.activeId,
+              }
+            : prev
         );
+        pushToast('success', 'Ruta actualizada.');
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al actualizar ruta.'));
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleDeleteCareerTrack = useCallback(
+    async (trackId: string) => {
+      try {
+        const res = await adapter.deleteCareerTrack(trackId);
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                careerTracks: res.tracks,
+                activeCareerTrackId: res.activeId,
+              }
+            : prev
+        );
+        pushToast('info', 'Ruta eliminada.');
+      } catch (err) {
+        pushToast('error', formatErrorMessage(err, 'Error al eliminar ruta.'));
       }
     },
     [adapter, pushToast]
@@ -727,6 +825,10 @@ export default function App() {
     [snapshot?.ideas]
   );
 
+  const hideCareerBar = Boolean(
+    snapshot?.hideCareerBar || snapshot?.settings?.hideCareerBar
+  );
+
   return (
     <div className="w-screen h-screen overflow-hidden flex flex-col bg-[var(--nd-bg)] text-[var(--nd-fg)] select-none">
       {/* Pinned Top Window Chrome */}
@@ -739,33 +841,37 @@ export default function App() {
         onToggleTheme={() =>
           setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
         }
+        onOpenSettings={() => setSettingsOpen(true)}
         onWindowAction={handleWindowAction}
       />
 
-      {/* Pinned Career & Tech Radar Strip (fixed height skeleton prevents vertical shift) */}
-      {snapshot ? (
-        <CareerRadarStrip
-          tracks={snapshot.careerTracks}
-          activeTrackId={snapshot.activeCareerTrackId}
-          onSelectTrack={handleSelectCareerTrack}
-          onAdvanceStep={handleAdvanceCareerStep}
-          onAddTrack={handleAddCareerTrack}
-        />
-      ) : (
-        <div
-          aria-hidden="true"
-          className="h-11 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-[var(--nd-border)] bg-[var(--nd-bg)]"
-        >
-          <div className="flex items-center gap-3 animate-pulse">
-            <div className="h-7 w-40 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
-            <div className="h-3 w-28 rounded bg-[var(--nd-surface-muted)]" />
+      {/* Flexible Pinned Focus Strip (hidden when hideCareerBar=true) */}
+      {!hideCareerBar &&
+        (snapshot ? (
+          <CareerRadarStrip
+            tracks={snapshot.careerTracks}
+            activeTrackId={snapshot.activeCareerTrackId}
+            onSelectTrack={handleSelectCareerTrack}
+            onAdvanceStep={handleAdvanceCareerStep}
+            onAddTrack={handleAddCareerTrack}
+            onUpdateTrack={handleUpdateCareerTrack}
+            onDeleteTrack={handleDeleteCareerTrack}
+            onHideBar={() => void handleHideCareerBar()}
+          />
+        ) : (
+          <div
+            aria-hidden="true"
+            className="h-11 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-[var(--nd-border)] bg-[var(--nd-bg)]"
+          >
+            <div className="flex items-center gap-3 animate-pulse">
+              <div className="h-7 w-40 rounded-full bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
+              <div className="h-3 w-28 rounded-full bg-[var(--nd-surface-muted)]" />
+            </div>
+            <div className="flex items-center gap-2 animate-pulse">
+              <div className="h-7 w-20 rounded-full bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
+            </div>
           </div>
-          <div className="flex items-center gap-2 animate-pulse">
-            <div className="h-7 w-20 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
-            <div className="h-7 w-16 rounded-md bg-[var(--nd-surface)] border border-[var(--nd-border)]" />
-          </div>
-        </div>
-      )}
+        ))}
 
       {/* Pinned Segmented Navigation Bar */}
       <TopNavBar
@@ -784,19 +890,19 @@ export default function App() {
               {[0, 1, 2].map((idx) => (
                 <div
                   key={idx}
-                  className="h-40 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]"
+                  className="h-40 rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)]"
                 />
               ))}
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7 h-72 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
-              <div className="lg:col-span-5 h-72 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
+              <div className="lg:col-span-7 h-72 rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
+              <div className="lg:col-span-5 h-72 rounded-2xl border border-[var(--nd-border)] bg-[var(--nd-surface)]" />
             </div>
           </div>
         ) : (
           <motion.div
             key={activeTab}
-            initial={{ opacity: 0, y: 5 }}
+            initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
           >
@@ -814,8 +920,14 @@ export default function App() {
                   onRegisterScript={handleRegisterScript}
                   onToggleMcpServer={handleToggleMcpServer}
                   onApplyMcpProfile={handleApplyMcpProfile}
+                  onRescanMcp={() => void handleRescanMcp()}
+                  onCreateMcpProfile={(label, ids) =>
+                    void handleCreateMcpProfile(label, ids)
+                  }
+                  onDeleteMcpProfile={(id) => void handleDeleteMcpProfile(id)}
                   onSafeRestartClient={handleSafeRestartClient}
                   onToggleSimulatedLock={handleToggleSimulatedLock}
+                  onOpenSettings={() => setSettingsOpen(true)}
                 />
               </TabErrorBoundary>
             )}
@@ -836,6 +948,7 @@ export default function App() {
                   connectionMode={connection.mode}
                   isSimulating={isSimulatingAgents}
                   onSimulateRun={handleSimulateAgents}
+                  onOpenSettings={() => setSettingsOpen(true)}
                 />
               </TabErrorBoundary>
             )}
@@ -857,7 +970,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Compact Floating Level 2 Approval Overlay (zero layout shift) */}
+      {/* Slide-over Runtime Settings Drawer */}
+      <SettingsDrawer
+        open={settingsOpen}
+        settings={snapshot?.settings ?? FALLBACK_SETTINGS}
+        onClose={() => setSettingsOpen(false)}
+        onSave={handleSaveSettings}
+        onValidate={handleValidateSettings}
+      />
+
+      {/* Compact Floating Level 2 Approval Overlay */}
       <ApprovalBanner
         approvals={pendingApprovals}
         onResolve={handleResolveApproval}
