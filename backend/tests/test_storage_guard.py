@@ -495,19 +495,19 @@ class TestStorageGuardModuleEndToEnd(unittest.TestCase):
             event_bus=_RecordingEventBus(),  # type: ignore[arg-type]
         )
         self.assertEqual(
-            guard.classify_action("scan_storage", {}),
+            guard.classify_action("scan_storage", {})[0],
             PermissionLevel.READ_ONLY,
         )
         self.assertEqual(
-            guard.classify_action("clean_storage", {"categories": ["media_caches", "safe_temps"]}),
+            guard.classify_action("clean_storage", {"categories": ["media_caches", "safe_temps"]})[0],
             PermissionLevel.AUTONOMOUS_REVERSIBLE,
         )
         self.assertEqual(
-            guard.classify_action("clean_storage", {"categories": ["dev_artifacts"]}),
+            guard.classify_action("clean_storage", {"categories": ["dev_artifacts"]})[0],
             PermissionLevel.EXPLICIT_APPROVAL,
         )
         self.assertEqual(
-            guard.classify_action("clean_storage", {"target_ids": ["devart-foo-node_modules"]}),
+            guard.classify_action("clean_storage", {"target_ids": ["devart-foo-node_modules"]})[0],
             PermissionLevel.EXPLICIT_APPROVAL,
         )
 
@@ -543,9 +543,11 @@ class TestStorageGuardModuleEndToEnd(unittest.TestCase):
         self.assertEqual(scan_out["jellyfinActiveStreams"], 1)
         self.assertEqual(scan_out["reclaimableMbByCategory"]["media_caches"], 1200.0)
 
-        # MCP clean_safe_caches MUST refuse dev_artifacts
-        with self.assertRaises(PermissionError):
-            asyncio.run(toolkit.clean_safe_caches(categories=["dev_artifacts"]))
+        # MCP clean_safe_caches MUST refuse dev_artifacts with structured denial
+        denied_out = asyncio.run(toolkit.clean_safe_caches(categories=["dev_artifacts"]))
+        self.assertFalse(denied_out["ok"])
+        self.assertTrue(denied_out["denied"])
+        self.assertIn("Nivel 2", denied_out["reason"])
 
         clean_out = asyncio.run(toolkit.clean_safe_caches(categories=["media_caches", "safe_temps"]))
         self.assertTrue(clean_out["ok"])
