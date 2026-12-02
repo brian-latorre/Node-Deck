@@ -22,16 +22,14 @@ import {
   getThemeDefinition,
   THEMES,
 } from '../../services/theme';
-import {
-  startNativeDrag,
-  type WindowAction,
-} from '../../services/windowBridge';
+import { type WindowAction } from '../../services/windowBridge';
 
 interface WindowTitleBarProps {
   connection: ConnectionState;
   idleGuard: IdleGuardState;
   lowDiskAlert: boolean;
   theme: ThemeId;
+  nativeFrame?: boolean;
   onReconnect: () => void;
   onToggleIdleGuard: () => void;
   onOpenStorageDrawer: () => void;
@@ -45,6 +43,7 @@ export function WindowTitleBar({
   idleGuard,
   lowDiskAlert,
   theme,
+  nativeFrame = false,
   onReconnect,
   onToggleIdleGuard,
   onOpenStorageDrawer,
@@ -79,30 +78,10 @@ export function WindowTitleBar({
     };
   }, [themeMenuOpen]);
 
-  const handleTitleBarMouseDown = (event: React.MouseEvent<HTMLElement>) => {
-    if (event.button !== 0) return;
-    const target = event.target as HTMLElement | null;
-    if (
-      target?.closest(
-        'button, a, input, [role="button"], [role="menu"], [data-no-drag="true"]'
-      )
-    ) {
-      return;
-    }
-    if (event.detail >= 2) {
-      onWindowAction('toggleMaximize');
-      return;
-    }
-    startNativeDrag();
-  };
-
   return (
-    <header
-      onMouseDown={handleTitleBarMouseDown}
-      className="h-10 shrink-0 px-3 flex items-center justify-between gap-2.5 border-b border-[var(--nd-border)] bg-[var(--nd-surface)] pywebview-drag-region"
-    >
+    <header className="h-10 shrink-0 px-3 flex items-center justify-between gap-2.5 border-b border-[var(--nd-border)] bg-[var(--nd-surface)]">
       {/* Left: Brand + Connection + Idle Guard */}
-      <div className="flex items-center gap-2 min-w-0 pywebview-no-drag">
+      <div className="flex items-center gap-2 min-w-0">
         <div className="flex items-center gap-2 shrink-0">
           <svg
             width="18"
@@ -212,8 +191,8 @@ export function WindowTitleBar({
         )}
       </div>
 
-      {/* Right: Ajustes + Theme Switcher + Vertical Dock + Native Window Controls */}
-      <div className="flex items-center gap-1 shrink-0 pywebview-no-drag">
+      {/* Right: Ajustes + Theme Switcher + Vertical Dock + Tray / Optional Window Controls */}
+      <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"
           onClick={onOpenSettings}
@@ -330,41 +309,45 @@ export function WindowTitleBar({
           type="button"
           onClick={() => onWindowAction('hideToTray')}
           aria-label="Ocultar en bandeja"
-          title="Bandeja"
+          title="Ocultar en bandeja (Alt+Q o clic en el ícono para volver)"
           className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
         >
           <ArrowDownToLine className="w-3.5 h-3.5" />
         </button>
 
-        <button
-          type="button"
-          onClick={() => onWindowAction('minimize')}
-          aria-label="Minimizar ventana"
-          title="Minimizar"
-          className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
-        >
-          <Minus className="w-3.5 h-3.5" />
-        </button>
+        {!nativeFrame && (
+          <>
+            <button
+              type="button"
+              onClick={() => onWindowAction('minimize')}
+              aria-label="Minimizar ventana"
+              title="Minimizar"
+              className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
 
-        <button
-          type="button"
-          onClick={() => onWindowAction('toggleMaximize')}
-          aria-label="Maximizar o restaurar"
-          title="Maximizar / Restaurar"
-          className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
-        >
-          <Maximize2 className="w-3 h-3" />
-        </button>
+            <button
+              type="button"
+              onClick={() => onWindowAction('toggleMaximize')}
+              aria-label="Maximizar o restaurar"
+              title="Maximizar / Restaurar"
+              className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-[var(--nd-fg)] hover:bg-[var(--nd-surface-muted)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+            >
+              <Maximize2 className="w-3 h-3" />
+            </button>
 
-        <button
-          type="button"
-          onClick={() => onWindowAction('close')}
-          aria-label="Cerrar ventana"
-          title="Cerrar"
-          className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-white hover:bg-[var(--status-danger)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+            <button
+              type="button"
+              onClick={() => onWindowAction('close')}
+              aria-label="Cerrar ventana"
+              title="Cerrar"
+              className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--nd-fg-muted)] hover:text-white hover:bg-[var(--status-danger)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--nd-accent)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </>
+        )}
       </div>
     </header>
   );

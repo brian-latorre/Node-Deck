@@ -3,7 +3,7 @@ import type { NodeDeckSnapshot } from '../types/nodedeck';
 export function createInitialMockSnapshot(): NodeDeckSnapshot {
   return {
     settings: {
-      mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+      mcpDirectory: 'C:\\Dev\\Tools\\MCPs',
       mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
       mcpClientConfigPath: 'C:\\Users\\Dev\\AppData\\Roaming\\Claude\\claude_desktop_config.json',
       scriptsDir: 'C:\\Dev\\Tools\\Scripts',
@@ -11,6 +11,7 @@ export function createInitialMockSnapshot(): NodeDeckSnapshot {
       scanRoots: [
         'C:\\Dev\\Development',
         'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+        'C:\\Dev\\Tools\\MCPs',
       ],
       obsidianDailyDir: '',
       hideCareerBar: false,
@@ -428,6 +429,32 @@ export function createInitialMockSnapshot(): NodeDeckSnapshot {
         activePort: null,
         lastModifiedLabel: 'Hace 3 días',
         lastModifiedMinutesAgo: 4320,
+      },
+      {
+        id: 'proj-mcp-filesystem',
+        name: 'filesystem-mcp',
+        environment: 'mcps',
+        rootPath: 'C:\\Dev\\Tools\\MCPs',
+        fullPath: 'C:\\Dev\\Tools\\MCPs\\filesystem-mcp',
+        stack: ['Node/TS', 'MCP'],
+        gitBranch: 'main',
+        dirtyFiles: 0,
+        activePort: null,
+        lastModifiedLabel: 'Hace 18 min',
+        lastModifiedMinutesAgo: 18,
+      },
+      {
+        id: 'proj-mcp-obsidian',
+        name: 'obsidian-vault-mcp',
+        environment: 'mcps',
+        rootPath: 'C:\\Dev\\Tools\\MCPs',
+        fullPath: 'C:\\Dev\\Tools\\MCPs\\obsidian-vault-mcp',
+        stack: ['Python', 'MCP'],
+        gitBranch: 'main',
+        dirtyFiles: 1,
+        activePort: null,
+        lastModifiedLabel: 'Hace 1 h',
+        lastModifiedMinutesAgo: 60,
       },
     ],
     agents: {

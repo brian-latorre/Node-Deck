@@ -96,6 +96,14 @@ class UndoActionBody(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class WindowsStartupBody(BaseModel):
+    enabled: bool
+
+
+class InstallShortcutsBody(BaseModel):
+    includeStartup: Optional[bool] = None
+
+
 def _runtime(request: Request) -> Any:
     return request.app.state.runtime
 
@@ -107,6 +115,7 @@ def build_api_router() -> APIRouter:
     async def health(request: Request) -> dict[str, Any]:
         rt = _runtime(request)
         return {
+            "ok": True,
             "status": "ok",
             "version": rt.settings.version,
             "mode": "local",
@@ -165,6 +174,52 @@ def build_api_router() -> APIRouter:
     async def trigger_self_update(request: Request) -> dict[str, Any]:
         rt = _runtime(request)
         return await rt.command_bus.execute("trigger_self_update", {}, actor="ui")
+
+    # ---- Conflict-Free Local Override Config (nodedeck.local.json) ----
+    @router.get("/local-config")
+    async def get_local_config(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("get_local_config", {}, actor="ui")
+
+    @router.post("/local-config/init")
+    async def init_local_config(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("init_local_config", {}, actor="ui")
+
+    @router.post("/local-config/reload")
+    async def reload_local_config(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("reload_local_config", {}, actor="ui")
+
+    # ---- Windows Desktop Shortcuts & Startup Integration ----
+    @router.get("/system/desktop-integration")
+    async def get_desktop_integration(request: Request) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute("get_desktop_integration", {}, actor="ui")
+
+    @router.post("/system/desktop-integration/startup")
+    async def toggle_windows_startup(
+        request: Request,
+        body: WindowsStartupBody,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "set_windows_startup",
+            {"enabled": body.enabled},
+            actor="ui",
+        )
+
+    @router.post("/system/desktop-integration/shortcuts")
+    async def create_desktop_shortcuts(
+        request: Request,
+        body: Optional[InstallShortcutsBody] = None,
+    ) -> dict[str, Any]:
+        rt = _runtime(request)
+        return await rt.command_bus.execute(
+            "install_desktop_shortcuts",
+            {"include_startup": body.includeStartup if body is not None else None},
+            actor="ui",
+        )
 
     # ---- Agents Lock Override ----
     @router.post("/agents/lock-override")

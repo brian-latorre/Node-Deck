@@ -270,8 +270,71 @@ class ServiceManager:
             )
             self._services[record.id] = record
 
+        await self.sync_local_extra_services()
         await self.auto_discover_external_services()
         self._ttl_task = asyncio.create_task(self._ephemeral_ttl_loop())
+
+    async def sync_local_extra_services(self) -> int:
+        """Ingests services declared in nodedeck.local.json without overwriting user manual services."""
+        entries = getattr(self.settings, "extra_services", None)
+        if not isinstance(entries, list) or not entries:
+            return 0
+
+        synced = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            command = str(entry.get("command") or "").strip()
+            cwd = str(entry.get("cwd") or "").strip()
+            if not name or not command or not cwd:
+                continue
+            svc_id = str(entry.get("id") or f"local-{slugify_service_id(name)}").strip()
+            policy_raw = str(entry.get("policy") or "on-demand")
+            policy: ServicePolicy = (
+                policy_raw
+                if policy_raw in ("ephemeral", "on-demand", "persistent")
+                else "on-demand"
+            )
+            idle_ttl = max(30, int(entry.get("idleTtlSeconds", 300)))
+            auto_start = bool(entry.get("autoStart", False))
+
+            existing = self._services.get(svc_id)
+            if existing is None:
+                rec = ServiceRecord(
+                    id=svc_id,
+                    name=name,
+                    command=command,
+                    cwd=cwd,
+                    auto_start=auto_start,
+                    policy=policy,
+                    idle_ttl_seconds=idle_ttl,
+                    source="local-config",
+                    manifest_path="nodedeck.local.json",
+                )
+                rec.logs.append(f"[{_timestamp_hhmmss()}] Cargado desde nodedeck.local.json")
+                self._services[svc_id] = rec
+                await self._persist_record(rec)
+                synced += 1
+            elif existing.source == "local-config" and existing.status != "RUNNING":
+                existing.name = name
+                existing.command = command
+                existing.cwd = cwd
+                existing.auto_start = auto_start
+                existing.policy = policy
+                existing.idle_ttl_seconds = idle_ttl
+                await self._persist_record(existing)
+                synced += 1
+
+        if synced > 0:
+            await self.event_bus.publish(
+                "service_updated",
+                {
+                    "services": self.list_services(),
+                    "detectedServices": self.discover_live_services(),
+                },
+            )
+        return synced
 
     async def auto_discover_external_services(
         self,

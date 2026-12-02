@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 DEFAULT_SCAN_ROOTS: List[str] = [
     r"C:\Dev\Development",
     r"C:\Dev\Desarrollo con Inteligencia Artificial",
+    r"C:\Dev\Tools\MCPs",
 ]
 
 
@@ -28,6 +29,7 @@ class Settings(BaseSettings):
     version: str = Field(default="0.5.0")
 
     scan_roots: List[str] = Field(default_factory=lambda: list(DEFAULT_SCAN_ROOTS))
+    scan_depth: int = Field(default=2)
     db_path: Path = Field(default=Path("backend/data/nodedeck.db"))
     transcript_path: Optional[Path] = Field(default=None)
     obsidian_daily_dir: Optional[Path] = Field(default=None)
@@ -35,8 +37,13 @@ class Settings(BaseSettings):
     mcp_directory: Optional[Path] = Field(default=None)
     mcp_switch_script: Optional[Path] = Field(default=None)
     mcp_client_config_path: Optional[Path] = Field(default=None)
+    mcp_client_config_paths: List[str] = Field(default_factory=list)
     scripts_dir: Optional[Path] = Field(default=None)
     dist_dir: Optional[Path] = Field(default=None)
+
+    extra_services: List[dict] = Field(default_factory=list)
+    extra_mcp_servers: dict = Field(default_factory=dict)
+    agent_process_patterns: List[str] = Field(default_factory=list)
 
     approval_timeout_seconds: float = Field(default=30.0)
     shutdown_dry_run: bool = Field(default=True)
@@ -101,7 +108,13 @@ class Settings(BaseSettings):
             target = Path(candidate).resolve()
         except OSError:
             return False
-        for root in self.resolved_scan_roots():
+        allowed_roots = list(self.resolved_scan_roots())
+        if self.mcp_directory is not None:
+            try:
+                allowed_roots.append(self.mcp_directory.resolve())
+            except OSError:
+                pass
+        for root in allowed_roots:
             try:
                 if target == root or target.is_relative_to(root):
                     return True

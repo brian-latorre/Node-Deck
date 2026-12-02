@@ -8,11 +8,20 @@ from typing import Any, Optional
 from app.config import DEFAULT_SCAN_ROOTS, Settings
 from app.core.database import Database
 from app.core.event_bus import EventBus
+from app.core.local_config import (
+    ensure_local_config_file,
+    get_local_config_status,
+    load_local_overrides,
+    save_local_overrides,
+)
 
 SETTINGS_KV_KEY = "runtime_settings_v1"
 WINDOW_BOUNDS_KV_KEY = "window_bounds_v1"
+LOCAL_CONFIG_MTIME_KV_KEY = "local_config_mtime_v1"
+MCPS_ROOT_MIGRATED_KV_KEY = "mcps_root_migrated_v1"
 
-DEFAULT_MCP_DIR = r"C:\Dev\Tools\mcps"
+DEFAULT_MCP_DIR = r"C:\Dev\Tools\MCPs"
+ALT_MCP_DIR_LOWER = r"C:\Dev\Tools\mcps"
 ALT_MCP_DIR = r"C:\Dev\Tools\msps"
 DEFAULT_SCRIPTS_DIR = r"C:\Dev\Tools\Scripts"
 
@@ -27,13 +36,10 @@ DEFAULT_THEME = "plum-rose"
 
 
 def detect_default_mcp_dir() -> str:
-    """Prefers C:\\Dev\\Tools\\mcps, falling back to C:\\Dev\\Tools\\msps if that exists."""
-    primary = Path(DEFAULT_MCP_DIR)
-    alt = Path(ALT_MCP_DIR)
-    if primary.exists():
-        return str(primary)
-    if alt.exists():
-        return str(alt)
+    """Prefers C:\\Dev\\Tools\\MCPs, falling back to mcps/msps if present."""
+    for candidate in (Path(DEFAULT_MCP_DIR), Path(ALT_MCP_DIR_LOWER), Path(ALT_MCP_DIR)):
+        if candidate.exists():
+            return str(candidate)
     return DEFAULT_MCP_DIR
 
 
@@ -69,7 +75,7 @@ def detect_default_client_config_path() -> str:
 
 
 class RuntimeSettingsManager:
-    """Persists flexible runtime paths, UI preferences, and window bounds in SQLite."""
+    """Persists flexible runtime paths, UI preferences, and window bounds in SQLite + nodedeck.local.json."""
 
     def __init__(
         self,
@@ -77,10 +83,13 @@ class RuntimeSettingsManager:
         settings: Settings,
         db: Database,
         event_bus: EventBus,
+        local_config_path: Optional[Path] = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.event_bus = event_bus
+        self._local_config_path = local_config_path
+        self._local_overrides: dict[str, Any] = {}
         self._state: dict[str, Any] = self._build_defaults()
 
     def _build_defaults(self) -> dict[str, Any]:
@@ -118,10 +127,12 @@ class RuntimeSettingsManager:
             "SELECT value_json FROM kv_state WHERE key = ?",
             (SETTINGS_KV_KEY,),
         )
+        has_saved_db = False
         if row is not None:
             try:
                 saved = json.loads(str(row["value_json"]))
                 if isinstance(saved, dict):
+                    has_saved_db = True
                     merged = self._build_defaults()
                     for key in merged:
                         if key in saved and saved[key] is not None:
@@ -131,7 +142,141 @@ class RuntimeSettingsManager:
                     self._state = merged
             except json.JSONDecodeError:
                 pass
+
+        # One-time migration for existing SQLite databases that predate C:\Dev\Tools\MCPs in scanRoots
+        migrated_row = await self.db.fetchone(
+            "SELECT value_json FROM kv_state WHERE key = ?",
+            (MCPS_ROOT_MIGRATED_KV_KEY,),
+        )
+        if migrated_row is None:
+            current_roots = list(self._state.get("scanRoots") or [])
+            mcp_root = str(self._state.get("mcpDirectory") or DEFAULT_MCP_DIR).strip() or DEFAULT_MCP_DIR
+            lower_roots = {r.lower().rstrip("\\/") for r in current_roots}
+            if mcp_root.lower().rstrip("\\/") not in lower_roots and DEFAULT_MCP_DIR.lower() not in lower_roots:
+                current_roots.append(mcp_root)
+                self._state["scanRoots"] = current_roots
+                if has_saved_db:
+                    await self._persist_state_only()
+            await self.db.execute(
+                """
+                INSERT INTO kv_state (key, value_json) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (MCPS_ROOT_MIGRATED_KV_KEY, json.dumps({"migrated": True})),
+            )
+
+        await self._sync_local_overrides(force=not has_saved_db)
         self._apply_to_config()
+
+    async def _persist_state_only(self) -> None:
+        await self.db.execute(
+            """
+            INSERT INTO kv_state (key, value_json) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            (SETTINGS_KV_KEY, json.dumps(self._state, ensure_ascii=False)),
+        )
+
+    async def _sync_local_overrides(self, *, force: bool = False) -> bool:
+        """Applies conflict-free nodedeck.local.json overrides when newer than last sync."""
+        overrides, _, file_mtime = load_local_overrides(self._local_config_path)
+        self._local_overrides = overrides
+
+        # Always apply non-SQLite extension fields from nodedeck.local.json
+        self.settings.mcp_client_config_paths = list(overrides.get("mcpClientConfigPaths", []))
+        self.settings.extra_services = list(overrides.get("extraServices", []))
+        self.settings.extra_mcp_servers = dict(overrides.get("extraMcpServers", {}))
+        self.settings.agent_process_patterns = list(overrides.get("agentProcessPatterns", []))
+        if "scanDepth" in overrides:
+            self.settings.scan_depth = int(overrides["scanDepth"])
+
+        if not overrides or file_mtime <= 0:
+            return False
+
+        last_mtime = 0.0
+        mtime_row = await self.db.fetchone(
+            "SELECT value_json FROM kv_state WHERE key = ?",
+            (LOCAL_CONFIG_MTIME_KV_KEY,),
+        )
+        if mtime_row is not None:
+            try:
+                last_mtime = float(json.loads(str(mtime_row["value_json"])).get("mtime", 0.0))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                last_mtime = 0.0
+
+        if not force and file_mtime <= last_mtime:
+            return False
+
+        applied = False
+        for key in (
+            "mcpDirectory",
+            "mcpSwitchScript",
+            "mcpClientConfigPath",
+            "scriptsDir",
+            "transcriptPath",
+            "obsidianDailyDir",
+            "jellyfinUrl",
+            "jellyfinApiKey",
+            "hideCareerBar",
+            "jellyfinEnabled",
+            "lowDiskThresholdGb",
+            "devInactiveDays",
+            "scanRoots",
+        ):
+            if key in overrides and overrides[key] is not None:
+                # Don't clobber existing non-empty value with blank string from template unless explicitly populated
+                if isinstance(overrides[key], str) and not overrides[key].strip() and str(self._state.get(key, "")).strip():
+                    continue
+                self._state[key] = overrides[key]
+                applied = True
+
+        if "theme" in overrides and str(overrides["theme"]) in VALID_THEMES:
+            self._state["theme"] = str(overrides["theme"])
+            applied = True
+
+        await self._persist_state_only()
+        await self.db.execute(
+            """
+            INSERT INTO kv_state (key, value_json) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            (LOCAL_CONFIG_MTIME_KV_KEY, json.dumps({"mtime": file_mtime})),
+        )
+        return applied
+
+    async def reload_local_overrides(self) -> dict[str, Any]:
+        """Forces an immediate reload of nodedeck.local.json into runtime Settings & SQLite."""
+        await self._sync_local_overrides(force=True)
+        self._apply_to_config()
+        await self.event_bus.publish(
+            "settings_updated",
+            {
+                "settings": self.get_settings(),
+                "hideCareerBar": self._state["hideCareerBar"],
+            },
+        )
+        return self.get_local_config_info()
+
+    def get_local_config_info(self) -> dict[str, Any]:
+        return get_local_config_status(path=self._local_config_path)
+
+    def ensure_local_config_exists(self) -> dict[str, Any]:
+        """Creates nodedeck.local.json seeded with current settings if it does not exist yet."""
+        if self._local_config_path is not None:
+            if not self._local_config_path.exists():
+                save_local_overrides(self.get_settings(), self._local_config_path)
+            return get_local_config_status(path=self._local_config_path)
+
+        defaults = {
+            **self.get_settings(),
+            "scanDepth": self.settings.scan_depth,
+            "mcpClientConfigPaths": list(self.settings.mcp_client_config_paths),
+            "extraServices": list(self.settings.extra_services),
+            "extraMcpServers": dict(self.settings.extra_mcp_servers),
+            "agentProcessPatterns": list(self.settings.agent_process_patterns),
+        }
+        ensure_local_config_file(defaults=defaults)
+        return self.get_local_config_info()
 
     def _apply_to_config(self) -> None:
         mcp_dir = str(self._state.get("mcpDirectory") or "").strip()
@@ -232,13 +377,7 @@ class RuntimeSettingsManager:
         self._state = next_state
         self._apply_to_config()
 
-        await self.db.execute(
-            """
-            INSERT INTO kv_state (key, value_json) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
-            """,
-            (SETTINGS_KV_KEY, json.dumps(self._state, ensure_ascii=False)),
-        )
+        await self._persist_state_only()
         await self.event_bus.publish(
             "settings_updated",
             {

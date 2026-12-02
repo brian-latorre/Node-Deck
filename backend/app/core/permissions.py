@@ -69,6 +69,8 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "get_project_context": PermissionLevel.READ_ONLY,
     "list_detected_services": PermissionLevel.READ_ONLY,
     "scan_storage": PermissionLevel.READ_ONLY,
+    "get_local_config": PermissionLevel.READ_ONLY,
+    "get_desktop_integration": PermissionLevel.READ_ONLY,
     # Level 1: Autonomous Reversible
     "start_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "stop_service": PermissionLevel.AUTONOMOUS_REVERSIBLE,
@@ -92,6 +94,10 @@ ACTION_LEVELS: dict[str, PermissionLevel] = {
     "add_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "toggle_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     "delete_storage_target": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "reload_local_config": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "init_local_config": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "set_windows_startup": PermissionLevel.AUTONOMOUS_REVERSIBLE,
+    "install_desktop_shortcuts": PermissionLevel.AUTONOMOUS_REVERSIBLE,
     # Level 2: Explicit UI Approval Required when actor == "agent"
     "restart_ai_client": PermissionLevel.EXPLICIT_APPROVAL,
     "update_mcp_config": PermissionLevel.EXPLICIT_APPROVAL,

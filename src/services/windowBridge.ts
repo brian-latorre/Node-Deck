@@ -5,6 +5,10 @@ export interface PyWebViewApi {
   close?: () => Promise<void> | void;
   redock_top_vertical?: () => Promise<unknown> | unknown;
   start_native_drag?: () => Promise<boolean> | boolean | void;
+  get_window_mode?: () =>
+    | Promise<{ nativeFrame?: boolean }>
+    | { nativeFrame?: boolean };
+  set_window_theme?: (themeId: string) => Promise<boolean> | boolean | void;
 }
 
 declare global {
@@ -34,8 +38,46 @@ export function isPyWebViewAvailable(): boolean {
 }
 
 /**
- * Triggers native Windows Win32 HTCAPTION drag (ReleaseCapture + WM_NCLBUTTONDOWN)
- * so Aero Snap, edge docking, and Windows 11 Snap Layouts work identically to VS Code.
+ * Returns whether the desktop shell is rendering a real Windows 11 OS frame
+ * (frameless=False, native Aero Snap & resize) so the web header hides
+ * duplicate minimize/maximize/close buttons.
+ */
+export async function getWindowMode(): Promise<{ nativeFrame: boolean }> {
+  if (typeof window === 'undefined') {
+    return { nativeFrame: false };
+  }
+  const api = window.pywebview?.api;
+  if (!api) {
+    return { nativeFrame: false };
+  }
+  if (typeof api.get_window_mode === 'function') {
+    try {
+      const res = await api.get_window_mode();
+      return { nativeFrame: res?.nativeFrame !== false };
+    } catch {
+      return { nativeFrame: true };
+    }
+  }
+  return { nativeFrame: true };
+}
+
+/**
+ * Synchronizes the active NodeDeck theme with Windows 11 DWM title bar colors.
+ */
+export function syncWindowTheme(themeId: string): void {
+  if (typeof window === 'undefined') return;
+  const api = window.pywebview?.api;
+  if (typeof api?.set_window_theme === 'function') {
+    try {
+      void api.set_window_theme(themeId);
+    } catch {
+      // Ignore outside native desktop shell
+    }
+  }
+}
+
+/**
+ * Legacy helper kept for backward compatibility when frameless mode is explicitly forced.
  */
 export function startNativeDrag(): void {
   if (typeof window === 'undefined') return;

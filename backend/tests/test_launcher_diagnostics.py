@@ -150,6 +150,10 @@ class TestLauncherBootDiagnostics(unittest.TestCase):
                 async def save_window_bounds(*_args):
                     return None
 
+                @staticmethod
+                def get_settings():
+                    return {"theme": "plum-rose"}
+
             @staticmethod
             def set_window_focus_callback(_cb):
                 return None
@@ -187,7 +191,10 @@ class TestLauncherBootDiagnostics(unittest.TestCase):
             def attach_window(self, _win):
                 pass
 
-            def configure_native_frame(self):
+            def configure_native_frame(self, **_kwargs):
+                return True
+
+            def set_theme(self, _theme_id):
                 return True
 
             def toggle_visibility(self):
@@ -290,13 +297,25 @@ class TestLauncherBootDiagnostics(unittest.TestCase):
                 "signal_existing_instance": lambda **_kwargs: True,
             },
         )
-        _make_mod("app.desktop.tray", {"NodeDeckTray": _FakeTray})
+        _make_mod(
+            "app.desktop.tray",
+            {
+                "NodeDeckTray": _FakeTray,
+                "generate_nodedeck_ico": lambda path: path,
+            },
+        )
         _make_mod(
             "app.desktop.window",
             {
                 "DesktopWindowController": _FakeController,
                 "WindowBridgeApi": lambda ctrl: ctrl,
                 "resolve_webview2_storage_dir": lambda: Path(self.tmp.name) / "wv2",
+                "get_theme_dwm_spec": lambda _theme: {
+                    "dark": True,
+                    "captionHex": "#1B151D",
+                    "textHex": "#F5EEF8",
+                    "borderHex": "#382D3D",
+                },
             },
         )
         _make_mod("app.main", {"create_app": lambda **_kwargs: _FakeApp()})
@@ -360,23 +379,136 @@ class TestLauncherBootDiagnostics(unittest.TestCase):
 
     def test_vbs_launcher_and_gitignore_contracts(self) -> None:
         vbs_text = (REPO_ROOT / "scripts" / "launch_nodedeck.vbs").read_text(encoding="utf-8")
-        self.assertIn("launcher_debug.log", vbs_text)
-        self.assertIn(r"backend\.venv\Scripts\python.exe", vbs_text)
+        # Instant tray wake via HTTP before spawning pythonw (zero log lock contention)
+        self.assertIn("/api/health", vbs_text)
+        self.assertIn("/api/window/focus", vbs_text)
         self.assertIn(r"backend\.venv\Scripts\pythonw.exe", vbs_text)
         self.assertIn(r"backend\run_desktop.py", vbs_text)
         self.assertIn(r"dist\index.html", vbs_text)
-        self.assertIn("cmd.exe /c", vbs_text)
-        self.assertIn("2>&1", vbs_text)
-        self.assertIn("shell.Run cmd, 0, False", vbs_text)
+        self.assertIn("Iniciar_NodeDeck.bat", vbs_text)
         self.assertIn("MsgBox", vbs_text)
-        # Ensure we never silently fall back to global pythonw.exe
+        # Ensure we never silently fall back to global pythonw.exe or lock launcher_debug.log via cmd redirection
         self.assertNotIn('pythonwExe = "pythonw.exe"', vbs_text)
+        self.assertNotIn("2>&1", vbs_text)
+
+        # Verify native frame is used in run_desktop.py (Windows 11 Aero Snap & resize)
+        run_desktop_text = (BACKEND_DIR / "run_desktop.py").read_text(encoding="utf-8")
+        self.assertIn("frameless=False", run_desktop_text)
+        self.assertIn("--tray", run_desktop_text)
+
+        # Verify root cross-platform & installer launchers exist
+        self.assertTrue((REPO_ROOT / "Iniciar_NodeDeck.bat").is_file())
+        self.assertTrue((REPO_ROOT / "Iniciar_NodeDeck_Silencioso.vbs").is_file())
+        self.assertTrue((REPO_ROOT / "start_nodedeck.sh").is_file())
+        self.assertTrue((REPO_ROOT / "Instalar_NodeDeck_Escritorio.bat").is_file())
+        self.assertTrue((REPO_ROOT / "nodedeck.local.example.json").is_file())
 
         gitignore_lines = [
             line.strip()
             for line in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
         ]
         self.assertIn("launcher_debug.log", gitignore_lines)
+        self.assertIn("nodedeck.local.json", gitignore_lines)
+        self.assertIn("NodeDeck.exe", gitignore_lines)
+        self.assertIn(".last_build_hash", gitignore_lines)
+
+    def test_local_config_sanitization_and_atomic_persistence(self) -> None:
+        from app.core.local_config import (
+            get_local_config_status,
+            load_local_overrides,
+            sanitize_local_overrides,
+            save_local_overrides,
+        )
+
+        cleaned = sanitize_local_overrides(
+            {
+                "mcpDirectory": r"C:\Dev\Tools\MCPs",
+                "scanRoots": [r"C:\Dev\Tools\MCPs", r"C:\Dev\Tools\MCPs", "bad\x00path"],
+                "scanDepth": 99,
+                "extraServices": [
+                    {"name": "My Bot", "command": "python bot.py", "cwd": r"C:\Dev\Bot"},
+                    {"name": "Missing Cmd"},
+                ],
+                "extraMcpServers": {
+                    "my-mcp": {"command": "node", "args": ["dist/index.js"]},
+                },
+                "agentProcessPatterns": ["custom-agent", ""],
+                "unknownKey": "ignored",
+            }
+        )
+        self.assertEqual(cleaned["mcpDirectory"], r"C:\Dev\Tools\MCPs")
+        self.assertEqual(cleaned["scanRoots"], [r"C:\Dev\Tools\MCPs"])
+        self.assertEqual(cleaned["scanDepth"], 3)
+        self.assertEqual(len(cleaned["extraServices"]), 1)
+        self.assertIn("my-mcp", cleaned["extraMcpServers"])
+        self.assertEqual(cleaned["agentProcessPatterns"], ["custom-agent"])
+        self.assertNotIn("unknownKey", cleaned)
+
+        cfg_path = Path(self.tmp.name) / "nodedeck.local.json"
+        save_local_overrides(cleaned, path=cfg_path)
+        loaded, resolved, mtime = load_local_overrides(path=cfg_path)
+        self.assertEqual(resolved, cfg_path)
+        self.assertGreater(mtime, 0.0)
+        self.assertEqual(loaded["mcpDirectory"], r"C:\Dev\Tools\MCPs")
+        status = get_local_config_status(path=cfg_path, repo_root=Path(self.tmp.name))
+        self.assertTrue(status["exists"])
+        self.assertEqual(status["summary"]["extraMcpServersCount"], 1)
+
+    def test_dwm_colorref_and_scanner_mcp_stack_detection(self) -> None:
+        from app.desktop.window import get_theme_dwm_spec, hex_to_colorref
+
+        fake_psutil = types.ModuleType("psutil")
+        fake_psutil.net_connections = lambda **_kw: []  # type: ignore[attr-defined]
+        fake_config = types.ModuleType("app.config")
+        fake_config.Settings = object  # type: ignore[attr-defined]
+        fake_db = types.ModuleType("app.core.database")
+        fake_db.Database = object  # type: ignore[attr-defined]
+        fake_eb = types.ModuleType("app.core.event_bus")
+        fake_eb.EventBus = object  # type: ignore[attr-defined]
+
+        fake_services = types.ModuleType("app.modules.services")
+        fake_services.ServiceManager = object  # type: ignore[attr-defined]
+
+        patched = {}
+        if "psutil" not in sys.modules:
+            patched["psutil"] = fake_psutil
+        if "pydantic" not in sys.modules:
+            patched["app.config"] = fake_config
+            patched["app.core.database"] = fake_db
+            patched["app.core.event_bus"] = fake_eb
+        if "watchdog" not in sys.modules:
+            patched["app.modules.services"] = fake_services
+
+        with mock.patch.dict(sys.modules, patched):
+            from app.modules.scanner import _classify_environment, _detect_stack
+
+        # RGB #1B151D -> BGR 0x001D151B
+        self.assertEqual(hex_to_colorref("#1B151D"), 0x001D151B)
+        spec = get_theme_dwm_spec("alabaster-plum")
+        self.assertFalse(spec["dark"])
+
+        # Scanner classifies MCPs root and distinguishes Node/TS + MCP vs React
+        root_mcps = Path(self.tmp.name) / "MCPs"
+        node_mcp = root_mcps / "browser-mcp"
+        node_mcp.mkdir(parents=True)
+        (node_mcp / "package.json").write_text(
+            '{"name": "browser-mcp", "dependencies": {"@modelcontextprotocol/sdk": "^1.0.0"}}',
+            encoding="utf-8",
+        )
+        py_mcp = root_mcps / "vault-mcp"
+        py_mcp.mkdir(parents=True)
+        (py_mcp / "pyproject.toml").write_text(
+            '[project]\nname = "vault-mcp"\ndependencies = ["fastmcp>=2.0"]\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(_classify_environment(root_mcps), "mcps")
+        node_stack = _detect_stack(node_mcp, is_mcp_root=True)
+        self.assertIn("Node/TS", node_stack)
+        self.assertIn("MCP", node_stack)
+        self.assertNotIn("React", node_stack)
+        py_stack = _detect_stack(py_mcp, is_mcp_root=True)
+        self.assertIn("Python", py_stack)
+        self.assertIn("MCP", py_stack)
 
 
 if __name__ == "__main__":

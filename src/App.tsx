@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import type {
   ConnectionState,
+  DesktopIntegrationStatus,
   IdeaNote,
   INodeDeckAdapter,
+  LocalConfigStatus,
   McpProfileId,
   NavTabId,
   NodeDeckSnapshot,
@@ -32,7 +34,12 @@ import {
   loadSavedTheme,
   saveThemeLocally,
 } from './services/theme';
-import { invokeWindowAction, type WindowAction } from './services/windowBridge';
+import {
+  getWindowMode,
+  invokeWindowAction,
+  syncWindowTheme,
+  type WindowAction,
+} from './services/windowBridge';
 import { WindowTitleBar } from './components/layout/WindowTitleBar';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { ToastStack } from './components/layout/ToastStack';
@@ -49,7 +56,7 @@ import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { isInboxIdea } from './utils/ideaRouter';
 
 const FALLBACK_SETTINGS: RuntimeSettings = {
-  mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+  mcpDirectory: 'C:\\Dev\\Tools\\MCPs',
   mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
   mcpClientConfigPath: '',
   scriptsDir: 'C:\\Dev\\Tools\\Scripts',
@@ -57,6 +64,7 @@ const FALLBACK_SETTINGS: RuntimeSettings = {
   scanRoots: [
     'C:\\Dev\\Development',
     'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+    'C:\\Dev\\Tools\\MCPs',
   ],
   obsidianDailyDir: '',
   hideCareerBar: false,
@@ -117,7 +125,11 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<NodeDeckSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<NavTabId>('control');
   const [theme, setTheme] = useState<ThemeId>(loadSavedTheme);
+  const [nativeFrame, setNativeFrame] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localConfig, setLocalConfig] = useState<LocalConfigStatus | null>(null);
+  const [desktopIntegration, setDesktopIntegration] =
+    useState<DesktopIntegrationStatus | null>(null);
   const [storageDrawerOpen, setStorageDrawerOpen] = useState(false);
   const [storageCleaning, setStorageCleaning] = useState(false);
   const [storageScanning, setStorageScanning] = useState(false);
@@ -171,11 +183,50 @@ export default function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  // Apply semantic data-theme + .dark class and persist locally
+  // Apply semantic data-theme + .dark class, persist locally, and sync Windows 11 DWM title bar
   useEffect(() => {
     applyThemeToDocument(theme);
     saveThemeLocally(theme);
+    syncWindowTheme(theme);
   }, [theme]);
+
+  // Detect native Windows 11 OS frame (pywebview frameless=False) so duplicate window controls stay hidden
+  useEffect(() => {
+    let active = true;
+    const detectWindowMode = async () => {
+      const mode = await getWindowMode();
+      if (active) {
+        setNativeFrame(mode.nativeFrame);
+        syncWindowTheme(theme);
+      }
+    };
+    void detectWindowMode();
+    const handlePyWebViewReady = () => {
+      void detectWindowMode();
+    };
+    window.addEventListener('pywebviewready', handlePyWebViewReady);
+    return () => {
+      active = false;
+      window.removeEventListener('pywebviewready', handlePyWebViewReady);
+    };
+  }, [theme]);
+
+  // Refresh local-config and desktop integration status whenever Settings drawer opens
+  useEffect(() => {
+    if (!settingsOpen) return;
+    let active = true;
+    void Promise.all([
+      adapter.getLocalConfig().catch(() => null),
+      adapter.getDesktopIntegration().catch(() => null),
+    ]).then(([cfg, desktop]) => {
+      if (!active) return;
+      if (cfg) setLocalConfig(cfg);
+      if (desktop) setDesktopIntegration(desktop);
+    });
+    return () => {
+      active = false;
+    };
+  }, [settingsOpen, adapter]);
 
   const handleSelectTheme = useCallback(
     (nextTheme: ThemeId) => {
@@ -460,6 +511,69 @@ export default function App() {
       pushToast(
         'error',
         formatErrorMessage(err, 'No se pudo iniciar actualización.')
+      );
+    }
+  }, [adapter, pushToast]);
+
+  const handleInitLocalConfig = useCallback(async () => {
+    try {
+      const info = await adapter.initLocalConfig();
+      setLocalConfig(info);
+      pushToast('success', 'Plantilla nodedeck.local.json creada.');
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo crear nodedeck.local.json.')
+      );
+    }
+  }, [adapter, pushToast]);
+
+  const handleReloadLocalConfig = useCallback(async () => {
+    try {
+      const result = await adapter.reloadLocalConfig();
+      setLocalConfig(result);
+      const refreshed = await adapter.getInitialSnapshot();
+      setSnapshot(refreshed);
+      if (isValidThemeId(refreshed.settings?.theme)) {
+        setTheme(refreshed.settings.theme);
+      }
+      pushToast(
+        'success',
+        `Configuración local recargada (${refreshed.projects.length} proyectos, ${refreshed.mcpServers.length} MCPs).`
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudo recargar la configuración local.')
+      );
+    }
+  }, [adapter, pushToast]);
+
+  const handleToggleWindowsStartup = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const res = await adapter.setWindowsStartup(enabled);
+        setDesktopIntegration(res.status);
+        pushToast(res.ok ? 'success' : 'info', res.message);
+      } catch (err) {
+        pushToast(
+          'error',
+          formatErrorMessage(err, 'No se pudo cambiar el inicio con Windows.')
+        );
+      }
+    },
+    [adapter, pushToast]
+  );
+
+  const handleInstallDesktopShortcuts = useCallback(async () => {
+    try {
+      const res = await adapter.installDesktopShortcuts();
+      setDesktopIntegration(res.status);
+      pushToast(res.ok ? 'success' : 'info', res.message);
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'No se pudieron crear los accesos directos.')
       );
     }
   }, [adapter, pushToast]);
@@ -757,6 +871,19 @@ export default function App() {
       pushToast('error', formatErrorMessage(err, 'Error cambiando bloqueo.'));
     }
   }, [adapter, snapshot?.agents.activeAgentsCount, pushToast]);
+
+  const handleRescanProjects = useCallback(async () => {
+    try {
+      const projects = await adapter.rescanProjects();
+      setSnapshot((prev) => (prev ? { ...prev, projects } : prev));
+      pushToast('info', `${projects.length} proyectos locales detectados.`);
+    } catch (err) {
+      pushToast(
+        'error',
+        formatErrorMessage(err, 'Error al reescanear proyectos.')
+      );
+    }
+  }, [adapter, pushToast]);
 
   const handleProjectAction = useCallback(
     async (projectId: string, action: ProjectActionType) => {
@@ -1117,6 +1244,7 @@ export default function App() {
         idleGuard={snapshot?.idleGuard ?? { armed: false, timeoutSeconds: 60 }}
         lowDiskAlert={lowDiskAlert}
         theme={theme}
+        nativeFrame={nativeFrame}
         onReconnect={handleReconnect}
         onToggleIdleGuard={handleToggleIdleGuard}
         onOpenStorageDrawer={() => setStorageDrawerOpen(true)}
@@ -1229,6 +1357,7 @@ export default function App() {
                   onProjectAction={handleProjectAction}
                   onCopyProjectContext={handleCopyProjectContext}
                   onCreateProjectCheckpoint={handleCreateProjectCheckpoint}
+                  onRescanProjects={handleRescanProjects}
                 />
               </TabErrorBoundary>
             )}
@@ -1265,9 +1394,12 @@ export default function App() {
       {/* Slide-over Runtime Settings Drawer */}
       <SettingsDrawer
         open={settingsOpen}
+        connectionMode={connection.mode}
         settings={snapshot?.settings ?? FALLBACK_SETTINGS}
         customStorageTargets={customStorageTargets}
         activeTheme={theme}
+        localConfig={localConfig}
+        desktopIntegration={desktopIntegration}
         onSelectTheme={handleSelectTheme}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
@@ -1275,6 +1407,10 @@ export default function App() {
         onTriggerSelfUpdate={handleTriggerSelfUpdate}
         onAddStorageTarget={handleAddStorageTarget}
         onDeleteStorageTarget={handleDeleteStorageTarget}
+        onInitLocalConfig={handleInitLocalConfig}
+        onReloadLocalConfig={handleReloadLocalConfig}
+        onToggleWindowsStartup={handleToggleWindowsStartup}
+        onInstallDesktopShortcuts={handleInstallDesktopShortcuts}
       />
 
       {/* Slide-over Storage & Media Guard Drawer */}

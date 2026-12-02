@@ -33,8 +33,13 @@ SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
 SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
 
 SW_MAXIMIZE = 3
+SW_SHOW = 5
 SW_RESTORE = 9
 
 # Win32 messages & hit-test constants for borderless native resizing + Aero Snap
@@ -384,8 +389,234 @@ def move_and_resize_win32(hwnd: Optional[int], x: int, y: int, width: int, heigh
         return False
 
 
+def is_window_effectively_visible(hwnd: Optional[int]) -> Optional[bool]:
+    """Returns True if Win32 window is visible and not minimized; None outside Windows."""
+    if os.name != "nt" or not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        return bool(user32.IsWindowVisible(hwnd)) and not bool(user32.IsIconic(hwnd))
+    except Exception:
+        return None
+
+
+def is_window_foreground(hwnd: Optional[int]) -> Optional[bool]:
+    """Returns True if Win32 window is currently the active foreground window; None outside Windows."""
+    if os.name != "nt" or not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        fg = int(user32.GetForegroundWindow())
+        return fg == int(hwnd)
+    except Exception:
+        return None
+
+
+# Win32 DWM attributes for native Windows 11 title bar styling
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_BORDER_COLOR = 34
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
+
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
+
+THEME_DWM_COLORS: dict[str, dict[str, Any]] = {
+    "plum-rose": {
+        "dark": True,
+        "captionHex": "#09080C",
+        "textHex": "#F3EDF5",
+        "borderHex": "#312438",
+    },
+    "obsidian-graphite": {
+        "dark": True,
+        "captionHex": "#0C0E12",
+        "textHex": "#ECEFF4",
+        "borderHex": "#282E38",
+    },
+    "midnight-indigo": {
+        "dark": True,
+        "captionHex": "#090D18",
+        "textHex": "#EDF2FF",
+        "borderHex": "#222E4D",
+    },
+    "alabaster-plum": {
+        "dark": False,
+        "captionHex": "#FAF7FA",
+        "textHex": "#201724",
+        "borderHex": "#DFD4E3",
+    },
+    "paper-minimal": {
+        "dark": False,
+        "captionHex": "#F8F9FA",
+        "textHex": "#14181F",
+        "borderHex": "#D7DCE2",
+    },
+}
+
+
+def hex_to_colorref(hex_color: str) -> int:
+    """Converts '#RRGGBB' to Win32 COLORREF (0x00BBGGRR)."""
+    clean = hex_color.strip().lstrip("#")
+    if len(clean) != 6:
+        return 0x000C0809
+    r = int(clean[0:2], 16)
+    g = int(clean[2:4], 16)
+    b = int(clean[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
+def get_theme_dwm_spec(theme_id: str) -> dict[str, Any]:
+    return dict(THEME_DWM_COLORS.get(theme_id, THEME_DWM_COLORS["plum-rose"]))
+
+
+def apply_dwm_theme(hwnd: Optional[int], theme_id: str = "plum-rose") -> bool:
+    """Applies Windows 11 DWM immersive dark mode, caption color, text color, and border color."""
+    if os.name != "nt" or not hwnd:
+        return False
+    spec = get_theme_dwm_spec(theme_id)
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dark_val = ctypes.c_int(1 if spec["dark"] else 0)
+        dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ctypes.byref(dark_val),
+            ctypes.sizeof(dark_val),
+        )
+        caption_val = ctypes.c_uint32(hex_to_colorref(spec["captionHex"]))
+        dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_CAPTION_COLOR,
+            ctypes.byref(caption_val),
+            ctypes.sizeof(caption_val),
+        )
+        text_val = ctypes.c_uint32(hex_to_colorref(spec["textHex"]))
+        dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_TEXT_COLOR,
+            ctypes.byref(text_val),
+            ctypes.sizeof(text_val),
+        )
+        border_val = ctypes.c_uint32(hex_to_colorref(spec["borderHex"]))
+        dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_BORDER_COLOR,
+            ctypes.byref(border_val),
+            ctypes.sizeof(border_val),
+        )
+        return True
+    except Exception as exc:
+        logger.debug("apply_dwm_theme falló: %s", exc)
+        return False
+
+
+def apply_native_window_icon(hwnd: Optional[int], icon_path: Optional[Path]) -> bool:
+    """Applies nodedeck.ico to the native Win32 window title bar and Taskbar icon."""
+    if os.name != "nt" or not hwnd or icon_path is None or not icon_path.is_file():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hicon_big = user32.LoadImageW(
+            None,
+            str(icon_path),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_LOADFROMFILE,
+        )
+        hicon_small = user32.LoadImageW(
+            None,
+            str(icon_path),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_LOADFROMFILE,
+        )
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+        return bool(hicon_big or hicon_small)
+    except Exception as exc:
+        logger.debug("apply_native_window_icon falló: %s", exc)
+        return False
+
+
+def bring_window_to_front_win32(hwnd: Optional[int]) -> bool:
+    """
+    Reliably restores and focuses a Windows HWND even when invoked from a background thread
+    (system tray click, Alt+Q global hotkey, or single-instance /api/window/focus wake).
+    """
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+
+        try:
+            # ASFW_ANY = 0xFFFFFFFF lets background tray/hotkey/launcher wake focus cleanly
+            user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        except Exception:
+            pass
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(user32.GetWindowThreadProcessId(hwnd, None))
+
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+
+            # Brief topmost pulse bypasses Windows 11 foreground lock even behind elevated apps
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+            user32.SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetActiveWindow(hwnd)
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception as exc:
+        logger.debug("bring_window_to_front_win32 falló: %s", exc)
+        return False
+
+
 class DesktopWindowController:
-    """Manages frameless pywebview window lifecycle, Aero Snap subclassing, docking, and debounced persistence."""
+    """Manages native Windows 11 pywebview window lifecycle, DWM theming, docking, and debounced persistence."""
 
     def __init__(
         self,
@@ -393,12 +624,16 @@ class DesktopWindowController:
         *,
         on_bounds_changed: Optional[Callable[[int, int, int, int], None]] = None,
         bounds_debounce_seconds: float = BOUNDS_SAVE_DEBOUNCE_SECONDS,
+        native_frame: bool = True,
+        initial_visible: bool = True,
     ) -> None:
         self.url = url
+        self.native_frame = bool(native_frame)
         self._window: Any = None
         self._lock = threading.Lock()
-        self._visible = True
+        self._visible = bool(initial_visible)
         self._maximized = False
+        self._current_theme = "plum-rose"
         self._on_bounds_changed = on_bounds_changed
         self._bounds_debounce_seconds = max(0.05, float(bounds_debounce_seconds))
         self._bounds_timer: Optional[threading.Timer] = None
@@ -418,22 +653,50 @@ class DesktopWindowController:
         with self._lock:
             self._window = window
 
-    def configure_native_frame(self) -> bool:
-        """Installs Win32 Aero Snap subclass (WM_NCCALCSIZE + WM_NCHITTEST) with style fallback."""
+    def configure_native_frame(
+        self,
+        *,
+        theme_id: str = "plum-rose",
+        icon_path: Optional[Path] = None,
+    ) -> bool:
+        """
+        Configures the Win32 HWND.
+        - In native_frame=True mode (Windows 11 default): preserves the standard OS frame so
+          Aero Snap, Snap Layouts, corner/edge resize, and Win+Arrow work 100% natively,
+          while applying DWM caption/border colors and the NodeDeck window icon.
+        - In legacy frameless mode: installs _Win32AeroSnapSubclass.
+        """
+        self._current_theme = theme_id or "plum-rose"
         with self._lock:
             hwnd = _extract_hwnd(self._window)
         if not hwnd:
             return False
 
+        if self.native_frame:
+            style_ok = apply_win32_resizable_frame(hwnd)
+            apply_dwm_theme(hwnd, self._current_theme)
+            apply_native_window_icon(hwnd, icon_path)
+            return style_ok
+
         subclass = _Win32AeroSnapSubclass(hwnd)
         if subclass.install():
             with self._lock:
                 self._subclass = subclass
+            apply_native_window_icon(hwnd, icon_path)
             return True
         return apply_win32_resizable_frame(hwnd)
 
+    def set_theme(self, theme_id: str) -> bool:
+        """Updates native Windows 11 DWM title bar & border color dynamically."""
+        self._current_theme = theme_id or "plum-rose"
+        with self._lock:
+            hwnd = _extract_hwnd(self._window)
+        return apply_dwm_theme(hwnd, self._current_theme)
+
     def start_native_drag(self) -> bool:
-        """Starts native Win32 caption drag so Windows 11 Snap Layouts & edge snapping work."""
+        """Starts native Win32 caption drag when running in legacy frameless mode."""
+        if self.native_frame:
+            return False
         with self._lock:
             hwnd = _extract_hwnd(self._window)
         return start_native_window_drag(hwnd)
@@ -540,37 +803,75 @@ class DesktopWindowController:
                 self._window.show()
             except Exception:
                 pass
-            try:
-                self._window.restore()
-            except Exception:
-                pass
-            try:
-                if hasattr(self._window, "on_top"):
-                    self._window.on_top = True
-                    self._window.on_top = False
-            except Exception:
-                pass
+            hwnd = _extract_hwnd(self._window)
+            # Only restore if minimized so we never break a maximized/snapped window state
+            if os.name == "nt" and hwnd:
+                try:
+                    if ctypes.windll.user32.IsIconic(hwnd):
+                        self._window.restore()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._window.restore()
+                except Exception:
+                    pass
+
+            focused_native = bring_window_to_front_win32(hwnd)
+            if not focused_native:
+                try:
+                    if hasattr(self._window, "on_top"):
+                        self._window.on_top = True
+                        self._window.on_top = False
+                except Exception:
+                    pass
             self._visible = True
 
-    def toggle_visibility(self) -> None:
+    def is_visible_and_active(self) -> bool:
+        """Checks actual Win32 visibility/minimized state (falling back to cached flag off-Windows)."""
         with self._lock:
-            currently_visible = self._visible
-        if currently_visible:
-            self.hide_to_tray()
-        else:
+            if self._window is None:
+                return False
+            hwnd = _extract_hwnd(self._window)
+            native_visible = is_window_effectively_visible(hwnd)
+            if native_visible is not None:
+                self._visible = native_visible
+                return native_visible
+            return self._visible
+
+    def toggle_visibility(self) -> None:
+        """
+        Smart toggle for Alt+Q and tray clicks:
+        - If hidden, minimized, or buried behind another window on Windows -> brings to front.
+        - If already visible and in foreground -> hides cleanly to tray.
+        """
+        with self._lock:
+            window = self._window
+            hwnd = _extract_hwnd(window) if window is not None else None
+            native_visible = is_window_effectively_visible(hwnd)
+            native_fg = is_window_foreground(hwnd)
+            currently_visible = self._visible if native_visible is None else native_visible
+
+        if not currently_visible:
             self.show_and_focus()
+            return
+
+        if native_fg is False:
+            self.show_and_focus()
+            return
+
+        self.hide_to_tray()
 
     def toggle_maximize(self) -> bool:
         """
-        Toggles cleanly between native Work-Area Maximize (clamped to rcWork via WM_NCCALCSIZE /
-        WM_GETMINMAXINFO on Windows) and the user's normal bounds.
+        Toggles cleanly between native Work-Area Maximize and normal bounds.
         """
         monitors = enumerate_work_areas()
         with self._lock:
             if self._window is None:
                 return False
 
-            if os.name == "nt" and self._subclass is not None:
+            if os.name == "nt" and (self.native_frame or self._subclass is not None):
                 hwnd = _extract_hwnd(self._window)
                 if hwnd:
                     user32 = ctypes.windll.user32
@@ -619,9 +920,9 @@ class DesktopWindowController:
         with self._lock:
             if self._window is not None:
                 self._maximized = False
-                if os.name == "nt":
-                    hwnd = _extract_hwnd(self._window)
-                    if hwnd and ctypes.windll.user32.IsZoomed(hwnd):
+                hwnd = _extract_hwnd(self._window)
+                if os.name == "nt" and hwnd:
+                    if ctypes.windll.user32.IsZoomed(hwnd) or ctypes.windll.user32.IsIconic(hwnd):
                         ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
                 try:
                     self._window.show()
@@ -635,6 +936,7 @@ class DesktopWindowController:
                         physical_dock.height,
                         physical=True,
                     )
+                    bring_window_to_front_win32(hwnd)
                 else:
                     self._apply_rect_locked(
                         logical_dock.x,
@@ -684,10 +986,16 @@ class DesktopWindowController:
 
 
 class WindowBridgeApi:
-    """JS bridge exposed as window.pywebview.api for WindowTitleBar controls & native Aero Snap drag."""
+    """JS bridge exposed as window.pywebview.api for WindowTitleBar controls & native DWM theme sync."""
 
     def __init__(self, controller: DesktopWindowController) -> None:
         self._controller = controller
+
+    def get_window_mode(self) -> dict[str, Any]:
+        return {"nativeFrame": self._controller.native_frame}
+
+    def set_window_theme(self, theme_id: str) -> dict[str, Any]:
+        return {"ok": self._controller.set_theme(str(theme_id))}
 
     def start_native_drag(self) -> dict[str, Any]:
         return {"ok": self._controller.start_native_drag()}

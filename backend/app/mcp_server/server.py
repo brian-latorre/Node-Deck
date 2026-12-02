@@ -134,6 +134,28 @@ class NodeDeckMcpToolkit:
             "jellyfinActiveStreams": int(jellyfin.get("activeStreams", 0)),
         }
 
+    async def get_local_config(self) -> dict[str, Any]:
+        """Returns the path and status of Git-ignored nodedeck.local.json for conflict-free local customization."""
+        data = await self.bus.execute("get_local_config", {}, actor="agent")
+        return {
+            "exists": bool(data.get("exists", False)),
+            "path": data.get("path", ""),
+            "examplePath": data.get("examplePath", ""),
+            "modifiedAt": data.get("modifiedAt"),
+            "summary": data.get("summary", {}),
+        }
+
+    async def reload_local_config(self) -> dict[str, Any]:
+        """Reloads nodedeck.local.json and rescans local projects, MCPs, and services without restarting NodeDeck."""
+        data = await self.bus.execute("reload_local_config", {}, actor="agent")
+        return {
+            "ok": True,
+            "path": data.get("path", ""),
+            "projectsCount": int(data.get("projectsCount", 0)),
+            "mcpServersCount": int(data.get("mcpServersCount", 0)),
+            "summary": data.get("summary", {}),
+        }
+
     # ---- Level 1: Autonomous Reversible ----
     async def start_service(self, service_id: str) -> dict[str, Any]:
         svc = await self.bus.execute(
@@ -274,6 +296,8 @@ def build_fastmcp_server(command_bus: CommandBus) -> tuple[FastMCP, NodeDeckMcpT
     mcp.tool()(toolkit.get_telemetry_summary)
     mcp.tool()(toolkit.get_career_status)
     mcp.tool()(toolkit.scan_storage)
+    mcp.tool()(toolkit.get_local_config)
+    mcp.tool()(toolkit.reload_local_config)
     mcp.tool()(toolkit.start_service)
     mcp.tool()(toolkit.stop_service)
     mcp.tool()(toolkit.restart_service)

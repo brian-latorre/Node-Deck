@@ -9,7 +9,11 @@ import {
   buildManifestSnippet,
   validateScriptDraft,
 } from './manifestBuilder';
-import { filterProjects, formatTokenCompact } from './projectFilter';
+import {
+  filterProjects,
+  formatTokenCompact,
+  groupProjectsByRoot,
+} from './projectFilter';
 import { MockDataAdapter } from '../services/dataAdapter';
 
 test('routeIdeaLocally routes explicit prefixes with highest priority', () => {
@@ -335,5 +339,71 @@ test('Storage & Media Guard: dry-run scan, safe clean clears lowDiskAlert, Level
   assert.ok(cleanRes.storage.disk.freeGb >= 20);
   assert.equal(cleanRes.jellyfin?.ok, true);
 });
+
+test('MCPs repository scanning, stack filters, dynamic root grouping, and local config adapters', async () => {
+  const adapter = new MockDataAdapter();
+  const snap = await adapter.getInitialSnapshot();
+
+  // Default scanRoots and mcpDirectory include C:\Dev\Tools\MCPs
+  assert.equal(snap.settings?.mcpDirectory, 'C:\\Dev\\Tools\\MCPs');
+  assert.ok(snap.settings?.scanRoots.includes('C:\\Dev\\Tools\\MCPs'));
+
+  // Filtering by mcps environment & MCP / Node/TS stack tags
+  const mcpRepos = filterProjects(snap.projects, {
+    environment: 'mcps',
+    stack: 'MCP',
+    query: '',
+  });
+  assert.ok(mcpRepos.length >= 2);
+  assert.ok(mcpRepos.every((p) => p.rootPath === 'C:\\Dev\\Tools\\MCPs'));
+
+  const nodeTsRepos = filterProjects(snap.projects, {
+    environment: 'mcps',
+    stack: 'Node/TS',
+    query: '',
+  });
+  assert.equal(nodeTsRepos.length, 1);
+  assert.equal(nodeTsRepos[0].name, 'filesystem-mcp');
+
+  // Dynamic grouping orders MCPs, AI Dev, Development and handles custom roots
+  const groups = groupProjectsByRoot([
+    ...snap.projects,
+    {
+      id: 'proj-custom-lab',
+      name: 'custom-tool',
+      environment: 'development',
+      rootPath: 'D:\\Workspace\\CustomTools',
+      fullPath: 'D:\\Workspace\\CustomTools\\custom-tool',
+      stack: ['Python'],
+      gitBranch: 'main',
+      dirtyFiles: 0,
+      activePort: null,
+      lastModifiedLabel: 'Ahora',
+      lastModifiedMinutesAgo: 0,
+    },
+  ]);
+  assert.equal(groups[0].title, 'MCPs');
+  assert.equal(groups[0].rootPath, 'C:\\Dev\\Tools\\MCPs');
+  assert.ok(groups.some((g) => g.title === 'AI Dev'));
+  assert.ok(groups.some((g) => g.title === 'Development'));
+  assert.ok(groups.some((g) => g.title === 'CustomTools'));
+
+  // Rescan, local-config init/reload, and desktop-integration contracts
+  const rescanned = await adapter.rescanProjects();
+  assert.equal(rescanned.length, snap.projects.length);
+
+  const cfgBefore = await adapter.getLocalConfig();
+  assert.equal(cfgBefore.exists, false);
+  const cfgAfter = await adapter.initLocalConfig();
+  assert.equal(cfgAfter.exists, true);
+  const reloaded = await adapter.reloadLocalConfig();
+  assert.equal(reloaded.projectsCount, snap.projects.length);
+
+  const desktop = await adapter.getDesktopIntegration();
+  assert.equal(desktop.supported, false);
+  const shortcutRes = await adapter.installDesktopShortcuts();
+  assert.equal(shortcutRes.ok, false);
+});
+
 
 

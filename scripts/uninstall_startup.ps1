@@ -4,15 +4,28 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$removedAny = $false
 
+# 1. Remove Windows Startup folder shortcut (%APPDATA%\...\Startup\NodeDeck.lnk)
+$startupDir = [Environment]::GetFolderPath("Startup")
+$startupLnk = Join-Path $startupDir "$AppName.lnk"
+if (Test-Path $startupLnk) {
+    Remove-Item -Path $startupLnk -Force -ErrorAction Stop
+    Write-Host "[NodeDeck] Acceso directo de inicio eliminado: $startupLnk" -ForegroundColor Yellow
+    $removedAny = $true
+}
+
+# 2. Remove legacy HKCU Run registry entry if present
+$runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if (Test-Path $runKeyPath) {
     $existing = Get-ItemProperty -Path $runKeyPath -Name $AppName -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
         Remove-ItemProperty -Path $runKeyPath -Name $AppName -ErrorAction Stop
-        Write-Host "[NodeDeck] Inicio automatico eliminado correctamente ($AppName)." -ForegroundColor Yellow
-        exit 0
+        Write-Host "[NodeDeck] Entrada de registro HKCU Run eliminada ($AppName)." -ForegroundColor Yellow
+        $removedAny = $true
     }
 }
 
-Write-Host "[NodeDeck] No se encontro entrada de inicio automatico para $AppName." -ForegroundColor Cyan
+if (-not $removedAny) {
+    Write-Host "[NodeDeck] No se encontro configuracion de inicio automatico para $AppName." -ForegroundColor Cyan
+}

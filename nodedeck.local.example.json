@@ -1,0 +1,24 @@
+{
+  "_comment": "Copia este archivo como 'nodedeck.local.json' (ignorado por Git). Tu agente local puede editarlo libremente para adaptar rutas, MCPs, servicios y patrones sin provocar conflictos en cada git pull.",
+  "scanRoots": [
+    "C:\\Dev\\Development",
+    "C:\\Dev\\Desarrollo con Inteligencia Artificial",
+    "C:\\Dev\\Tools\\MCPs"
+  ],
+  "scanDepth": 2,
+  "mcpDirectory": "C:\\Dev\\Tools\\MCPs",
+  "mcpSwitchScript": "C:\\Dev\\Tools\\Scripts\\mcp_switch.py",
+  "mcpClientConfigPath": "",
+  "mcpClientConfigPaths": [],
+  "scriptsDir": "C:\\Dev\\Tools\\Scripts",
+  "transcriptPath": "",
+  "obsidianDailyDir": "",
+  "lowDiskThresholdGb": 20,
+  "devInactiveDays": 30,
+  "jellyfinEnabled": false,
+  "jellyfinUrl": "http://127.0.0.1:8096",
+  "jellyfinApiKey": "",
+  "extraServices": [],
+  "extraMcpServers": {},
+  "agentProcessPatterns": []
+}

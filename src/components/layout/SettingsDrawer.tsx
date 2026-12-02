@@ -6,14 +6,20 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileJson,
   FolderSearch,
   HardDrive,
+  Monitor,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  ConnectionMode,
+  DesktopIntegrationStatus,
+  LocalConfigStatus,
   PathValidationItem,
   RuntimeSettings,
   StorageTargetItem,
@@ -27,9 +33,12 @@ import { TextInput } from '../ui/TextInput';
 
 interface SettingsDrawerProps {
   open: boolean;
+  connectionMode?: ConnectionMode;
   settings: RuntimeSettings;
   customStorageTargets: StorageTargetItem[];
   activeTheme: ThemeId;
+  localConfig?: LocalConfigStatus | null;
+  desktopIntegration?: DesktopIntegrationStatus | null;
   onSelectTheme: (themeId: ThemeId) => void;
   onClose: () => void;
   onSave: (patch: Partial<RuntimeSettings>) => Promise<void>;
@@ -43,13 +52,20 @@ interface SettingsDrawerProps {
     tier: StorageTier
   ) => Promise<void>;
   onDeleteStorageTarget: (targetId: string) => Promise<void>;
+  onInitLocalConfig?: () => Promise<void>;
+  onReloadLocalConfig?: () => Promise<void>;
+  onToggleWindowsStartup?: (enabled: boolean) => Promise<void>;
+  onInstallDesktopShortcuts?: () => Promise<void>;
 }
 
 export function SettingsDrawer({
   open,
+  connectionMode = 'mock',
   settings,
   customStorageTargets,
   activeTheme,
+  localConfig,
+  desktopIntegration,
   onSelectTheme,
   onClose,
   onSave,
@@ -57,6 +73,10 @@ export function SettingsDrawer({
   onTriggerSelfUpdate,
   onAddStorageTarget,
   onDeleteStorageTarget,
+  onInitLocalConfig,
+  onReloadLocalConfig,
+  onToggleWindowsStartup,
+  onInstallDesktopShortcuts,
 }: SettingsDrawerProps) {
   const [draft, setDraft] = useState<RuntimeSettings>(settings);
   const [newRoot, setNewRoot] = useState('');
@@ -68,6 +88,9 @@ export function SettingsDrawer({
   const [validating, setValidating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
+  const [reloadingLocal, setReloadingLocal] = useState(false);
+  const [installingShortcuts, setInstallingShortcuts] = useState(false);
+  const [togglingStartup, setTogglingStartup] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -98,6 +121,37 @@ export function SettingsDrawer({
       await onTriggerSelfUpdate();
     } finally {
       setUpdatingApp(false);
+    }
+  };
+
+  const handleInitOrReloadLocal = async (mode: 'init' | 'reload') => {
+    const fn = mode === 'init' ? onInitLocalConfig : onReloadLocalConfig;
+    if (!fn || reloadingLocal) return;
+    setReloadingLocal(true);
+    try {
+      await fn();
+    } finally {
+      setReloadingLocal(false);
+    }
+  };
+
+  const handleInstallShortcuts = async () => {
+    if (!onInstallDesktopShortcuts || installingShortcuts) return;
+    setInstallingShortcuts(true);
+    try {
+      await onInstallDesktopShortcuts();
+    } finally {
+      setInstallingShortcuts(false);
+    }
+  };
+
+  const handleToggleStartup = async (enabled: boolean) => {
+    if (!onToggleWindowsStartup || togglingStartup) return;
+    setTogglingStartup(true);
+    try {
+      await onToggleWindowsStartup(enabled);
+    } finally {
+      setTogglingStartup(false);
     }
   };
 
@@ -290,7 +344,7 @@ export function SettingsDrawer({
                   onChange={(e) =>
                     setDraft((prev) => ({ ...prev, mcpDirectory: e.target.value }))
                   }
-                  placeholder="C:\Dev\Tools\mcps"
+                  placeholder="C:\Dev\Tools\MCPs"
                 />
               </div>
 
@@ -654,6 +708,133 @@ export function SettingsDrawer({
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Escritorio e Inicio de Windows */}
+              <div className="space-y-2.5 pt-2 border-t border-[var(--nd-border)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Monitor className="w-3.5 h-3.5 text-[var(--nd-accent)]" />
+                    <span className="text-xs font-semibold text-[var(--nd-fg)]">
+                      Escritorio e Inicio de Windows
+                    </span>
+                  </div>
+                  {desktopIntegration?.supported && (
+                    <span className="font-mono text-[10.5px] text-[var(--status-ok)]">
+                      {desktopIntegration.desktopShortcutExists
+                        ? 'Instalado'
+                        : 'Sin acceso'}
+                    </span>
+                  )}
+                </div>
+
+                {desktopIntegration?.supported ? (
+                  <div className="space-y-2 rounded-xl border border-[var(--nd-border)] bg-[var(--nd-bg)] p-3">
+                    <Checkbox
+                      id="cfg-win-startup"
+                      checked={Boolean(desktopIntegration.startupEnabled)}
+                      disabled={togglingStartup}
+                      onChange={(checked) => void handleToggleStartup(checked)}
+                      label="Iniciar automáticamente con Windows (en bandeja)"
+                    />
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-[var(--nd-fg-muted)]">
+                        {desktopIntegration.desktopShortcutExists
+                          ? 'Acceso en Escritorio y Menú Inicio listo.'
+                          : 'Crea acceso directo en Escritorio y Menú Inicio.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallShortcuts()}
+                        disabled={installingShortcuts}
+                        className="h-7 px-3 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-surface-muted)] hover:bg-[var(--nd-surface-hover)] text-[11px] font-medium text-[var(--nd-fg)] cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {installingShortcuts
+                          ? 'Creando...'
+                          : desktopIntegration.desktopShortcutExists
+                            ? 'Actualizar accesos'
+                            : 'Crear acceso directo'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--nd-fg-muted)] leading-relaxed">
+                    {connectionMode === 'local'
+                      ? 'Integración de accesos directos solo disponible en Windows 11.'
+                      : 'En tu PC Windows ejecuta Instalar_NodeDeck_Escritorio.bat una vez para crear el acceso directo en Escritorio y activar el inicio en bandeja.'}
+                  </p>
+                )}
+              </div>
+
+              {/* Configuración local sin conflictos (nodedeck.local.json) */}
+              <div className="space-y-2 pt-2 border-t border-[var(--nd-border)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <FileJson className="w-3.5 h-3.5 text-[var(--nd-accent)]" />
+                    <span className="text-xs font-semibold text-[var(--nd-fg)]">
+                      Configuración local (sin conflictos Git)
+                    </span>
+                  </div>
+                  <span
+                    className={`font-mono text-[10.5px] ${
+                      localConfig?.exists
+                        ? 'text-[var(--status-ok)]'
+                        : 'text-[var(--nd-fg-subtle)]'
+                    }`}
+                  >
+                    {localConfig?.exists ? 'Activa' : 'Plantilla'}
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-[var(--nd-border)] bg-[var(--nd-bg)] p-3 space-y-2">
+                  <p className="text-[11px] text-[var(--nd-fg-muted)] leading-relaxed">
+                    Tu agente local puede editar{' '}
+                    <span className="font-mono text-[var(--nd-fg)]">
+                      nodedeck.local.json
+                    </span>{' '}
+                    (ignorado por Git) para adaptar rutas, MCPs y servicios sin
+                    conflictos en cada{' '}
+                    <span className="font-mono">git pull</span>.
+                  </p>
+
+                  {localConfig?.path && (
+                    <div className="font-mono text-[10.5px] text-[var(--nd-fg-subtle)] truncate">
+                      {localConfig.path}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-0.5">
+                    {!localConfig?.exists && onInitLocalConfig && (
+                      <button
+                        type="button"
+                        onClick={() => void handleInitOrReloadLocal('init')}
+                        disabled={reloadingLocal}
+                        className="h-7 px-3 rounded-full border border-[var(--nd-accent-border)] bg-[var(--nd-accent-soft)] hover:brightness-110 text-[11px] font-medium text-[var(--nd-accent)] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Crear plantilla
+                      </button>
+                    )}
+
+                    {onReloadLocalConfig && (
+                      <button
+                        type="button"
+                        onClick={() => void handleInitOrReloadLocal('reload')}
+                        disabled={reloadingLocal}
+                        className="h-7 px-3 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-surface-muted)] hover:bg-[var(--nd-surface-hover)] text-[11px] font-medium text-[var(--nd-fg)] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 text-[var(--nd-accent)] ${
+                            reloadingLocal ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>
+                          {reloadingLocal ? 'Recargando...' : 'Recargar ahora'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

@@ -8,14 +8,21 @@ Set-Location $RepoRoot
 $LogFile = Join-Path $RepoRoot "launcher_debug.log"
 $HashCacheFile = Join-Path $RepoRoot ".nodedeck_update_hashes.json"
 $VenvPython = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
+$NativeExe = Join-Path $RepoRoot "NodeDeck.exe"
+$SilentVbs = Join-Path $RepoRoot "Iniciar_NodeDeck_Silencioso.vbs"
 $LaunchVbs = Join-Path $RepoRoot "scripts\launch_nodedeck.vbs"
+$DesktopInstaller = Join-Path $RepoRoot "scripts\install_desktop_app.ps1"
 
 function Write-UpdateLog {
     param([string]$Message)
     $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     $line = "[$stamp] [update] $Message"
     Write-Host $line
-    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+    try {
+        Add-Content -Path $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    } catch {
+        # Never abort update if launcher_debug.log is temporarily held open by the running instance
+    }
 }
 
 function Get-FileSha256 {
@@ -43,11 +50,11 @@ if (Test-Path $HashCacheFile) {
     }
 }
 
-# 1. Pull latest changes
+# 1. Pull latest changes (nodedeck.local.json & backend/data/ are Git-ignored and untouched)
 Write-UpdateLog "Ejecutando git pull..."
 & git pull --ff-only 2>&1 | ForEach-Object { Write-UpdateLog "$_" }
 if ($LASTEXITCODE -ne 0) {
-    Write-UpdateLog "ERROR: git pull fallo (codigo $LASTEXITCODE). Revisa cambios locales."
+    Write-UpdateLog "ERROR: git pull fallo (codigo $LASTEXITCODE). Revisa cambios locales (recuerda usar nodedeck.local.json para ajustes locales)."
     exit $LASTEXITCODE
 }
 
@@ -113,11 +120,28 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+# 5b. Refresh native NodeDeck.exe if user already installed it
+if ((Test-Path $NativeExe) -and (Test-Path $DesktopInstaller)) {
+    try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DesktopInstaller -NoStartup | Out-Null
+    } catch {
+        Write-UpdateLog "Aviso al refrescar NodeDeck.exe: $($_.Exception.Message)"
+    }
+}
+
 # 6. Relaunch NodeDeck silently
-if (Test-Path $LaunchVbs) {
+if (Test-Path $NativeExe) {
+    Write-UpdateLog "Relanzando NodeDeck via NodeDeck.exe..."
+    Start-Process -FilePath $NativeExe -WorkingDirectory $RepoRoot
+    Write-UpdateLog "Actualizacion completada correctamente."
+} elseif (Test-Path $SilentVbs) {
+    Write-UpdateLog "Relanzando NodeDeck via Iniciar_NodeDeck_Silencioso.vbs..."
+    Start-Process -FilePath "wscript.exe" -ArgumentList "`"$SilentVbs`"" -WorkingDirectory $RepoRoot
+    Write-UpdateLog "Actualizacion completada correctamente."
+} elseif (Test-Path $LaunchVbs) {
     Write-UpdateLog "Relanzando NodeDeck via scripts\launch_nodedeck.vbs..."
     Start-Process -FilePath "wscript.exe" -ArgumentList "`"$LaunchVbs`"" -WorkingDirectory $RepoRoot
     Write-UpdateLog "Actualizacion completada correctamente."
 } else {
-    Write-UpdateLog "AVISO: No se encontro scripts\launch_nodedeck.vbs."
+    Write-UpdateLog "AVISO: No se encontro lanzador de NodeDeck."
 }

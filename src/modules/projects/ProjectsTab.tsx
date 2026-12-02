@@ -8,6 +8,7 @@ import {
   FolderOpen,
   GitBranch,
   Play,
+  RefreshCw,
   Search,
   Terminal,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import type {
 } from '../../types/nodedeck';
 import {
   filterProjects,
+  groupProjectsByRoot,
   type ProjectEnvFilter,
 } from '../../utils/projectFilter';
 import { TextInput } from '../../components/ui/TextInput';
@@ -27,16 +29,20 @@ interface ProjectsTabProps {
   onProjectAction: (projectId: string, action: ProjectActionType) => void;
   onCopyProjectContext: (projectId: string) => Promise<void>;
   onCreateProjectCheckpoint: (projectId: string) => Promise<void>;
+  onRescanProjects?: () => Promise<void>;
 }
 
 const ALL_ENV_OPTIONS: Array<{ id: ProjectEnvFilter; label: string }> = [
   { id: 'all', label: 'Todos' },
+  { id: 'mcps', label: 'MCPs' },
   { id: 'ai-dev', label: 'AI Dev' },
   { id: 'development', label: 'Development' },
 ];
 
 const ALL_STACK_OPTIONS: TechStackTag[] = [
+  'MCP',
   'Python',
+  'Node/TS',
   'React',
   'FastAPI',
   'Docker',
@@ -48,16 +54,19 @@ export function ProjectsTab({
   onProjectAction,
   onCopyProjectContext,
   onCreateProjectCheckpoint,
+  onRescanProjects,
 }: ProjectsTabProps) {
   const [envFilter, setEnvFilter] = useState<ProjectEnvFilter>('all');
   const [stackFilter, setStackFilter] = useState<TechStackTag | 'all'>('all');
   const [query, setQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [checkpointingId, setCheckpointingId] = useState<string | null>(null);
+  const [rescanning, setRescanning] = useState(false);
 
   // Smart dynamic filters: only show env/stack pills matching >= 1 project
   const availableEnvs = useMemo(() => {
     const counts = {
+      mcps: projects.filter((p) => p.environment === 'mcps').length,
       development: projects.filter((p) => p.environment === 'development').length,
       'ai-dev': projects.filter((p) => p.environment === 'ai-dev').length,
     };
@@ -87,8 +96,7 @@ export function ProjectsTab({
     [projects, envFilter, stackFilter, query]
   );
 
-  const aiGroup = filtered.filter((p) => p.environment === 'ai-dev');
-  const devGroup = filtered.filter((p) => p.environment === 'development');
+  const grouped = useMemo(() => groupProjectsByRoot(filtered), [filtered]);
 
   const hasActiveFilters =
     envFilter !== 'all' || stackFilter !== 'all' || query.trim().length > 0;
@@ -117,11 +125,26 @@ export function ProjectsTab({
     }
   };
 
-  const renderGroup = (title: string, rootPath: string, items: ProjectEntry[]) => {
+  const handleRescanClick = async () => {
+    if (!onRescanProjects || rescanning) return;
+    setRescanning(true);
+    try {
+      await onRescanProjects();
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const renderGroup = (
+    key: string,
+    title: string,
+    rootPath: string,
+    items: ProjectEntry[]
+  ) => {
     if (items.length === 0) return null;
 
     return (
-      <section className="space-y-2.5" aria-label={title}>
+      <section key={key} className="space-y-2.5" aria-label={title}>
         <div className="flex items-baseline justify-between gap-3">
           <div className="flex items-baseline gap-2.5 min-w-0">
             <h2 className="text-xs font-semibold text-[var(--nd-fg)] whitespace-nowrap">
@@ -319,26 +342,46 @@ export function ProjectsTab({
             </div>
           )}
 
-          <div
-            className={
-              isCompactMode
-                ? 'flex-1 min-w-[170px] max-w-xs'
-                : 'flex-1 max-w-md'
-            }
-          >
-            <label htmlFor="project-search-input" className="sr-only">
-              Buscar proyecto
-            </label>
-            <TextInput
-              id="project-search-input"
-              size="sm"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Buscar proyecto o branch..."
-              leftIcon={<Search className="w-3.5 h-3.5" />}
-              clearable
-              onClear={() => setQuery('')}
-            />
+          <div className="flex items-center gap-2 flex-1 min-w-[200px] justify-end">
+            <div
+              className={
+                isCompactMode
+                  ? 'flex-1 min-w-[160px] max-w-xs'
+                  : 'flex-1 max-w-md'
+              }
+            >
+              <label htmlFor="project-search-input" className="sr-only">
+                Buscar proyecto
+              </label>
+              <TextInput
+                id="project-search-input"
+                size="sm"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Buscar proyecto o branch..."
+                leftIcon={<Search className="w-3.5 h-3.5" />}
+                clearable
+                onClear={() => setQuery('')}
+              />
+            </div>
+
+            {onRescanProjects && (
+              <button
+                type="button"
+                onClick={() => void handleRescanClick()}
+                disabled={rescanning}
+                title="Reescanear repositorios locales (incluye C:\Dev\Tools\MCPs)"
+                aria-label="Reescanear repositorios locales"
+                className="h-8 px-3 rounded-full border border-[var(--nd-border-strong)] bg-[var(--nd-bg)] hover:bg-[var(--nd-surface-muted)] text-xs font-medium text-[var(--nd-fg)] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-[var(--nd-accent)] ${
+                    rescanning ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{rescanning ? 'Escaneando...' : 'Reescanear'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -417,12 +460,14 @@ export function ProjectsTab({
         </div>
       ) : (
         <div className="space-y-4">
-          {renderGroup(
-            'AI Dev',
-            'C:\\Dev\\Desarrollo con Inteligencia Artificial',
-            aiGroup
+          {grouped.map((group) =>
+            renderGroup(
+              `${group.environment}-${group.rootPath}`,
+              group.title,
+              group.rootPath,
+              group.items
+            )
           )}
-          {renderGroup('Development', 'C:\\Dev\\Development', devGroup)}
         </div>
       )}
     </div>

@@ -54,12 +54,14 @@ def _format_relative_time(mtime: float) -> tuple[str, int]:
 
 def _classify_environment(root_path: Path) -> str:
     lower = str(root_path).lower()
-    if "inteligencia artificial" in lower or "ai" in lower:
+    if "mcp" in lower or "msps" in lower:
+        return "mcps"
+    if "inteligencia artificial" in lower or re.search(r"(^|[\\/\s_-])ai([\\/\s_-]|$)", lower):
         return "ai-dev"
     return "development"
 
 
-def _detect_stack(project_dir: Path) -> list[str]:
+def _detect_stack(project_dir: Path, *, is_mcp_root: bool = False) -> list[str]:
     stack: list[str] = []
     pkg_json = project_dir / "package.json"
     pyproject = project_dir / "pyproject.toml"
@@ -68,8 +70,15 @@ def _detect_stack(project_dir: Path) -> list[str]:
     dockerfile = project_dir / "Dockerfile"
     compose = project_dir / "docker-compose.yml"
     compose_yaml = project_dir / "docker-compose.yaml"
+    mcp_manifests = (
+        project_dir / "mcp.json",
+        project_dir / "mcp_config.json",
+        project_dir / "server.json",
+    )
 
-    if pyproject.exists() or requirements.exists():
+    is_mcp = is_mcp_root or any(p.is_file() for p in mcp_manifests)
+
+    if pyproject.exists() or requirements.exists() or (project_dir / "server.py").is_file() or (project_dir / "main.py").is_file():
         stack.append("Python")
         py_text = ""
         for fp in (pyproject, requirements):
@@ -80,20 +89,34 @@ def _detect_stack(project_dir: Path) -> list[str]:
                     pass
         if "fastapi" in py_text:
             stack.append("FastAPI")
+        if "fastmcp" in py_text or "modelcontextprotocol" in py_text or re.search(r"(^|[\s\"'\[,;])mcp([>=<\s\"'\]\n,;]|$)", py_text):
+            is_mcp = True
 
     if pkg_json.exists():
         try:
             pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
             deps = {
-                **pkg_data.get("dependencies", {}),
-                **pkg_data.get("devDependencies", {}),
+                **(pkg_data.get("dependencies") or {}),
+                **(pkg_data.get("devDependencies") or {}),
             }
-            if "react" in deps or "vite" in deps:
+            dep_keys_lower = {str(k).lower() for k in deps.keys()}
+            pkg_name_lower = str(pkg_data.get("name") or "").lower()
+
+            if any(k in dep_keys_lower for k in ("react", "vite", "next", "preact", "solid-js")):
                 stack.append("React")
             else:
-                stack.append("React")
+                stack.append("Node/TS")
+
+            if (
+                any("modelcontextprotocol" in k or "fastmcp" in k for k in dep_keys_lower)
+                or "mcp" in pkg_name_lower
+            ):
+                is_mcp = True
         except (OSError, json.JSONDecodeError):
-            stack.append("React")
+            stack.append("Node/TS")
+
+    if is_mcp:
+        stack.append("MCP")
 
     if pack_toml.exists():
         stack.append("Minecraft/Packwiz")
@@ -101,7 +124,36 @@ def _detect_stack(project_dir: Path) -> list[str]:
     if dockerfile.exists() or compose.exists() or compose_yaml.exists():
         stack.append("Docker")
 
-    return stack
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(stack))
+
+
+def _has_project_markers(folder: Path, *, is_mcp_root: bool = False) -> tuple[bool, list[str], bool]:
+    """Returns (is_project, stack, has_manifest) for a candidate directory."""
+    manifest_file = folder / "nodedeck.manifest.json"
+    has_manifest = manifest_file.is_file()
+    has_git = (folder / ".git").exists()
+    has_entry_script = any(
+        (folder / fname).is_file()
+        for fname in (
+            "package.json",
+            "pyproject.toml",
+            "requirements.txt",
+            "mcp.json",
+            "mcp_config.json",
+            "server.json",
+            "server.py",
+            "main.py",
+            "index.js",
+            "index.ts",
+            "pack.toml",
+            "Dockerfile",
+        )
+    )
+    if not has_entry_script and not has_manifest and not has_git:
+        return False, [], False
+    stack = _detect_stack(folder, is_mcp_root=is_mcp_root)
+    return True, stack, has_manifest
 
 
 def _read_git_status(project_dir: Path) -> tuple[str, int]:
@@ -181,40 +233,74 @@ class ProjectScanner:
         """Returns {lowercase_slug: project_name} for dynamic zero-token idea routing."""
         return dict(self._folder_slugs)
 
+    def _collect_candidates(
+        self,
+        root_path: Path,
+        *,
+        is_mcp_root: bool,
+        max_depth: int,
+    ) -> list[tuple[Path, list[str], bool]]:
+        """Discovers direct projects and, for non-project category folders, nested repos up to max_depth."""
+        results: list[tuple[Path, list[str], bool]] = []
+
+        def _walk(current: Path, depth: int) -> None:
+            try:
+                children = sorted(current.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                return
+            for entry in children:
+                if not entry.is_dir() or entry.name in SKIP_DIRS or entry.name.startswith("."):
+                    continue
+                is_proj, stack, has_manifest = _has_project_markers(
+                    entry, is_mcp_root=is_mcp_root
+                )
+                if is_proj:
+                    results.append((entry, stack, has_manifest))
+                elif depth < max_depth:
+                    _walk(entry, depth + 1)
+
+        _walk(root_path, 1)
+        return results
+
     async def scan(self) -> list[dict[str, Any]]:
         listening = _discover_listening_ports_by_cwd()
         discovered: list[dict[str, Any]] = []
         manifest_paths: list[Path] = []
         slugs: dict[str, str] = {}
+        seen_roots: set[str] = set()
+        seen_paths: set[str] = set()
+        seen_ids: set[str] = set()
+        max_depth = max(1, min(3, int(getattr(self.settings, "scan_depth", 2))))
 
         for raw_root in self.settings.scan_roots:
             root_path = Path(raw_root)
             if not root_path.exists() or not root_path.is_dir():
                 continue
 
-            env_id = _classify_environment(root_path)
             resolved_root = root_path.resolve()
-
-            try:
-                children = sorted(root_path.iterdir(), key=lambda p: p.name.lower())
-            except OSError:
+            root_key = str(resolved_root).lower()
+            if root_key in seen_roots:
                 continue
+            seen_roots.add(root_key)
 
-            for entry in children:
-                if not entry.is_dir() or entry.name in SKIP_DIRS or entry.name.startswith("."):
-                    continue
+            env_id = _classify_environment(root_path)
+            is_mcp_root = env_id == "mcps"
 
+            candidates = self._collect_candidates(
+                root_path,
+                is_mcp_root=is_mcp_root,
+                max_depth=max_depth,
+            )
+
+            for entry, stack, has_manifest in candidates:
                 resolved_entry = entry.resolve()
-                # Check direct marker files or manifest inside project folder.
-                stack = _detect_stack(entry)
-                manifest_file = entry / "nodedeck.manifest.json"
-                has_manifest = manifest_file.exists() and manifest_file.is_file()
-                if has_manifest:
-                    manifest_paths.append(manifest_file)
-
-                # Include folders with detected stack, .git, or nodedeck.manifest.json.
-                if not stack and not has_manifest and not (entry / ".git").exists():
+                entry_key = str(resolved_entry).lower()
+                if entry_key in seen_paths:
                     continue
+                seen_paths.add(entry_key)
+
+                if has_manifest:
+                    manifest_paths.append(entry / "nodedeck.manifest.json")
 
                 branch, dirty = _read_git_status(entry)
                 try:
@@ -232,7 +318,14 @@ class ProjectScanner:
                     except ValueError:
                         continue
 
-                proj_id = _slug_id(entry.name, env_id)
+                base_id = _slug_id(entry.name, env_id)
+                proj_id = base_id
+                suffix = 2
+                while proj_id in seen_ids:
+                    proj_id = f"{base_id}-{suffix}"
+                    suffix += 1
+                seen_ids.add(proj_id)
+
                 project_dict = {
                     "id": proj_id,
                     "name": entry.name,

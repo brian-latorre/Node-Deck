@@ -3,10 +3,14 @@ import type {
   AgentOrchestrationState,
   CareerTrack,
   ConnectionState,
+  DesktopIntegrationActionResult,
+  DesktopIntegrationStatus,
   GitCheckpointResponse,
   IdeaNote,
   IdleGuardState,
   INodeDeckAdapter,
+  LocalConfigReloadResult,
+  LocalConfigStatus,
   McpProfile,
   McpProfileId,
   McpServer,
@@ -15,6 +19,7 @@ import type {
   PathValidationItem,
   ProjectActionType,
   ProjectContextResponse,
+  ProjectEntry,
   RegisterScriptPayload,
   RuntimeSettings,
   ServiceItem,
@@ -41,7 +46,7 @@ export const LOCAL_API_BASE = 'http://127.0.0.1:8765';
 export const LOCAL_WS_URL = 'ws://127.0.0.1:8765/ws';
 
 const DEFAULT_MOCK_SETTINGS: RuntimeSettings = {
-  mcpDirectory: 'C:\\Dev\\Tools\\mcps',
+  mcpDirectory: 'C:\\Dev\\Tools\\MCPs',
   mcpSwitchScript: 'C:\\Dev\\Tools\\Scripts\\mcp_switch.py',
   mcpClientConfigPath: '',
   scriptsDir: 'C:\\Dev\\Tools\\Scripts',
@@ -49,6 +54,7 @@ const DEFAULT_MOCK_SETTINGS: RuntimeSettings = {
   scanRoots: [
     'C:\\Dev\\Development',
     'C:\\Dev\\Desarrollo con Inteligencia Artificial',
+    'C:\\Dev\\Tools\\MCPs',
   ],
   obsidianDailyDir: '',
   hideCareerBar: false,
@@ -1169,6 +1175,86 @@ export class MockDataAdapter implements INodeDeckAdapter {
     this.state.lowDiskAlert = updated.lowDiskAlert;
     return deepClone(updated);
   }
+
+  async rescanProjects(): Promise<ProjectEntry[]> {
+    return deepClone(this.state.projects);
+  }
+
+  private mockLocalConfigExists = false;
+  private mockDesktopStatus: DesktopIntegrationStatus = {
+    supported: false,
+    platform: 'preview',
+    hasNativeExe: false,
+    exePath: 'NodeDeck.exe',
+    iconPath: 'assets/nodedeck.ico',
+    desktopShortcutExists: false,
+    desktopShortcutPath: '',
+    startMenuShortcutExists: false,
+    startMenuShortcutPath: '',
+    startupEnabled: false,
+    startupMethod: 'none',
+    startupPath: '',
+  };
+
+  async getLocalConfig(): Promise<LocalConfigStatus> {
+    const settings = this.state.settings ?? DEFAULT_MOCK_SETTINGS;
+    return {
+      exists: this.mockLocalConfigExists,
+      path: 'nodedeck.local.json',
+      examplePath: 'nodedeck.local.example.json',
+      modifiedAt: this.mockLocalConfigExists
+        ? new Date().toISOString().slice(0, 19)
+        : null,
+      mtime: this.mockLocalConfigExists ? Date.now() / 1000 : 0,
+      overrides: {},
+      summary: {
+        scanRootsCount: settings.scanRoots.length,
+        extraServicesCount: 0,
+        extraMcpServersCount: 0,
+        agentPatternsCount: 0,
+        mcpClientConfigPathsCount: 0,
+      },
+    };
+  }
+
+  async initLocalConfig(): Promise<LocalConfigStatus> {
+    this.mockLocalConfigExists = true;
+    return this.getLocalConfig();
+  }
+
+  async reloadLocalConfig(): Promise<LocalConfigReloadResult> {
+    const base = await this.getLocalConfig();
+    return {
+      ...base,
+      projectsCount: this.state.projects.length,
+      mcpServersCount: this.state.mcpServers.length,
+    };
+  }
+
+  async getDesktopIntegration(): Promise<DesktopIntegrationStatus> {
+    return deepClone(this.mockDesktopStatus);
+  }
+
+  async setWindowsStartup(
+    enabled: boolean
+  ): Promise<DesktopIntegrationActionResult> {
+    return {
+      ok: false,
+      message: enabled
+        ? 'Disponible al ejecutar NodeDeck localmente en Windows 11.'
+        : 'Disponible al ejecutar NodeDeck localmente en Windows 11.',
+      status: deepClone(this.mockDesktopStatus),
+    };
+  }
+
+  async installDesktopShortcuts(): Promise<DesktopIntegrationActionResult> {
+    return {
+      ok: false,
+      message:
+        'Ejecuta Instalar_NodeDeck_Escritorio.bat en tu PC Windows para crear los accesos directos.',
+      status: deepClone(this.mockDesktopStatus),
+    };
+  }
 }
 
 export class LocalBackendAdapter implements INodeDeckAdapter {
@@ -1483,6 +1569,12 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     });
   }
 
+  async rescanProjects(): Promise<ProjectEntry[]> {
+    return this.requestJson<ProjectEntry[]>('/api/projects/rescan', {
+      method: 'POST',
+    });
+  }
+
   async runProjectAction(
     projectId: string,
     action: ProjectActionType
@@ -1513,6 +1605,54 @@ export class LocalBackendAdapter implements INodeDeckAdapter {
     return this.requestJson<ActionResult>('/api/system/update', {
       method: 'POST',
     });
+  }
+
+  async getLocalConfig(): Promise<LocalConfigStatus> {
+    return this.requestJson<LocalConfigStatus>('/api/local-config');
+  }
+
+  async initLocalConfig(): Promise<LocalConfigStatus> {
+    return this.requestJson<LocalConfigStatus>('/api/local-config/init', {
+      method: 'POST',
+    });
+  }
+
+  async reloadLocalConfig(): Promise<LocalConfigReloadResult> {
+    return this.requestJson<LocalConfigReloadResult>('/api/local-config/reload', {
+      method: 'POST',
+    });
+  }
+
+  async getDesktopIntegration(): Promise<DesktopIntegrationStatus> {
+    return this.requestJson<DesktopIntegrationStatus>(
+      '/api/system/desktop-integration'
+    );
+  }
+
+  async setWindowsStartup(
+    enabled: boolean
+  ): Promise<DesktopIntegrationActionResult> {
+    return this.requestJson<DesktopIntegrationActionResult>(
+      '/api/system/desktop-integration/startup',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }
+    );
+  }
+
+  async installDesktopShortcuts(
+    includeStartup?: boolean
+  ): Promise<DesktopIntegrationActionResult> {
+    return this.requestJson<DesktopIntegrationActionResult>(
+      '/api/system/desktop-integration/shortcuts',
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          includeStartup === undefined ? {} : { includeStartup }
+        ),
+      }
+    );
   }
 
   triggerAgentSimulation(

@@ -48,6 +48,68 @@ export function filterProjects(
   });
 }
 
+export interface ProjectGroup {
+  rootPath: string;
+  environment: ProjectEnvironment;
+  title: string;
+  items: ProjectEntry[];
+}
+
+const ENV_GROUP_ORDER: Record<ProjectEnvironment, number> = {
+  mcps: 0,
+  'ai-dev': 1,
+  development: 2,
+};
+
+function inferGroupTitle(
+  rootPath: string,
+  environment: ProjectEnvironment
+): string {
+  const clean = rootPath.replace(/[\\/]+$/, '');
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  const tail = parts[parts.length - 1] ?? clean;
+  const lowerTail = tail.toLowerCase();
+
+  if (environment === 'mcps' || lowerTail === 'mcps' || lowerTail === 'msps') {
+    return 'MCPs';
+  }
+  if (environment === 'ai-dev') {
+    return 'AI Dev';
+  }
+  if (lowerTail === 'development') {
+    return 'Development';
+  }
+  return tail || 'Proyectos';
+}
+
+export function groupProjectsByRoot(projects: ProjectEntry[]): ProjectGroup[] {
+  const byKey = new Map<string, ProjectGroup>();
+
+  for (const project of projects) {
+    const rootPath = project.rootPath || '';
+    const key = `${project.environment}::${rootPath.toLowerCase()}`;
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        rootPath,
+        environment: project.environment,
+        title: inferGroupTitle(rootPath, project.environment),
+        items: [],
+      };
+      byKey.set(key, group);
+    }
+    group.items.push(project);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const orderDiff =
+      (ENV_GROUP_ORDER[a.environment] ?? 99) -
+      (ENV_GROUP_ORDER[b.environment] ?? 99);
+    if (orderDiff !== 0) return orderDiff;
+    return a.title.localeCompare(b.title);
+  });
+}
+
 export function formatTokenCompact(tokens: number): string {
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(2)}M`;

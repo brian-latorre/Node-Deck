@@ -24,6 +24,11 @@ from app.core.event_bus import EventBus
 from app.core.logging_config import configure_logging
 from app.core.module_registry import FunctionModuleAdapter, ModuleRegistry
 from app.core.permissions import PermissionGuard
+from app.desktop.windows_integration import (
+    get_desktop_integration_status,
+    install_desktop_shortcuts,
+    set_windows_startup,
+)
 from app.mcp_server.server import build_fastmcp_server
 from app.modules.agents_watcher import AgentsWatcher
 from app.modules.career import CareerManager
@@ -275,6 +280,14 @@ class NodeDeckRuntime:
             "scan_storage",
             lambda p: self.storage_guard.scan(publish=bool(p.get("publish", False))),
         )
+        self.command_bus.register(
+            "get_local_config",
+            self._async_wrap(lambda _: self.runtime_settings.get_local_config_info()),
+        )
+        self.command_bus.register(
+            "get_desktop_integration",
+            self._async_wrap(lambda _: get_desktop_integration_status()),
+        )
 
         # ---- Level 1: Autonomous Reversible ----
         self.command_bus.register(
@@ -428,6 +441,24 @@ class NodeDeckRuntime:
             "delete_storage_target",
             lambda p: self.storage_guard.delete_custom_target(str(p["target_id"])),
         )
+        self.command_bus.register(
+            "reload_local_config",
+            self._handle_reload_local_config,
+        )
+        self.command_bus.register(
+            "init_local_config",
+            self._async_wrap(lambda _: self.runtime_settings.ensure_local_config_exists()),
+        )
+        self.command_bus.register(
+            "set_windows_startup",
+            self._async_wrap(lambda p: set_windows_startup(bool(p.get("enabled", False)))),
+        )
+        self.command_bus.register(
+            "install_desktop_shortcuts",
+            self._async_wrap(
+                lambda p: install_desktop_shortcuts(include_startup=p.get("include_startup"))
+            ),
+        )
 
         # ---- Level 2: Explicit Approval when actor == "agent" ----
         self.command_bus.register(
@@ -481,6 +512,27 @@ class NodeDeckRuntime:
             },
         )
         return status
+
+    async def _handle_reload_local_config(self, _: dict[str, Any]) -> dict[str, Any]:
+        info = await self.runtime_settings.reload_local_overrides()
+        await self.services.sync_local_extra_services()
+        await self.services.auto_discover_external_services()
+        projects = await self.scanner.scan()
+        self.mcp_manager.rescan()
+        self.agents_watcher.start_file_watcher()
+        self.storage_guard.sync_from_runtime_settings(self.runtime_settings.get_settings())
+        await self.event_bus.publish(
+            "mcp_updated",
+            {
+                "mcpServers": self.mcp_manager.list_servers(),
+                "mcpProfiles": self.mcp_manager.list_profiles(),
+            },
+        )
+        return {
+            **info,
+            "projectsCount": len(projects),
+            "mcpServersCount": len(self.mcp_manager.list_servers()),
+        }
 
     async def _handle_update_settings(self, params: dict[str, Any]) -> dict[str, Any]:
         updated = await self.runtime_settings.update_settings(params)

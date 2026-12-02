@@ -5,16 +5,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$vbsPath = (Resolve-Path (Join-Path $scriptDir "launch_nodedeck.vbs")).Path
-$runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$command = "wscript.exe `"$vbsPath`""
+$installer = Join-Path $scriptDir "install_desktop_app.ps1"
 
-if (-not (Test-Path $runKeyPath)) {
-    New-Item -Path $runKeyPath -Force | Out-Null
+if (Test-Path $installer) {
+    & $installer -WithStartup
+    exit $LASTEXITCODE
 }
 
-Set-ItemProperty -Path $runKeyPath -Name $AppName -Value $command
-
-Write-Host "[NodeDeck] Inicio automatico registrado en HKCU Run." -ForegroundColor Green
-Write-Host "  Clave : $runKeyPath\$AppName"
-Write-Host "  Valor : $command"
+Write-Error "No se encontro scripts\install_desktop_app.ps1."
+exit 1

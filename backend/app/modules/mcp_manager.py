@@ -119,17 +119,128 @@ def _estimate_tokens_and_tools(name: str, entry: dict[str, Any]) -> tuple[int, i
     return (tokens, tools)
 
 
+def _infer_directory_mcp_config(entry: Path) -> Optional[tuple[str, dict[str, Any]]]:
+    """Infers an MCP server config from a single server folder, or returns None if not an MCP server folder."""
+    server_name = entry.name
+    manifest_candidates = [
+        entry / "mcp.json",
+        entry / "mcp_config.json",
+        entry / "server.json",
+    ]
+    for mf in manifest_candidates:
+        if mf.is_file():
+            try:
+                raw = json.loads(mf.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("mcpServers"), dict) and raw["mcpServers"]:
+                        first_key = next(iter(raw["mcpServers"]))
+                        first_val = raw["mcpServers"][first_key]
+                        if isinstance(first_val, dict):
+                            return str(first_key), {**first_val, "_sourcePath": str(entry)}
+                    return server_name, {**raw, "_sourcePath": str(entry)}
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    py_entry = next(
+        (
+            p
+            for p in (
+                entry / "server.py",
+                entry / "mcp_server.py",
+                entry / "main.py",
+                entry / "app.py",
+                entry / "src" / "server.py",
+                entry / "src" / "main.py",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if py_entry is not None:
+        venv_py = entry / ".venv" / "Scripts" / "python.exe"
+        if not venv_py.is_file():
+            venv_py = entry / ".venv" / "bin" / "python"
+        return server_name, {
+            "command": str(venv_py) if venv_py.is_file() else "python",
+            "args": [str(py_entry)],
+            "_sourcePath": str(entry),
+        }
+
+    pkg_json = entry / "package.json"
+    if pkg_json.is_file():
+        node_entry: Optional[Path] = None
+        try:
+            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(pkg_data, dict):
+                bin_field = pkg_data.get("bin")
+                main_field = pkg_data.get("main")
+                rel_candidate: Optional[str] = None
+                if isinstance(bin_field, str) and bin_field.strip():
+                    rel_candidate = bin_field.strip()
+                elif isinstance(bin_field, dict) and bin_field:
+                    first_bin = next(iter(bin_field.values()))
+                    if isinstance(first_bin, str) and first_bin.strip():
+                        rel_candidate = first_bin.strip()
+                elif isinstance(main_field, str) and main_field.strip():
+                    rel_candidate = main_field.strip()
+                if rel_candidate:
+                    cand_path = (entry / rel_candidate).resolve()
+                    if cand_path.is_file():
+                        node_entry = cand_path
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        if node_entry is None:
+            node_entry = next(
+                (
+                    p
+                    for p in (
+                        entry / "dist" / "index.js",
+                        entry / "build" / "index.js",
+                        entry / "index.js",
+                        entry / "src" / "index.ts",
+                    )
+                    if p.is_file()
+                ),
+                None,
+            )
+
+        return server_name, {
+            "command": "node",
+            "args": [str(node_entry or entry)],
+            "_sourcePath": str(entry),
+        }
+
+    if (entry / "pyproject.toml").is_file():
+        return server_name, {
+            "command": "uv",
+            "args": ["--directory", str(entry), "run", server_name],
+            "_sourcePath": str(entry),
+        }
+
+    if (entry / ".git").exists():
+        return server_name, {
+            "command": str(entry),
+            "args": [],
+            "_sourcePath": str(entry),
+        }
+
+    return None
+
+
 def _discover_installed_from_directory(mcp_dir: Optional[Path]) -> dict[str, dict[str, Any]]:
-    """Scans C:\\Dev\\Tools\\mcps (or msps fallback) for real installed MCP servers."""
+    """Scans C:\\Dev\\Tools\\MCPs (or mcps/msps fallback) for real installed MCP servers."""
     discovered: dict[str, dict[str, Any]] = {}
     if mcp_dir is None:
         return discovered
 
     target_dir = mcp_dir
-    if not target_dir.exists() and target_dir.name.lower() == "mcps":
-        alt = target_dir.with_name("msps")
-        if alt.exists():
-            target_dir = alt
+    if not target_dir.exists() and target_dir.name.lower() in ("mcps", "msps"):
+        for alt_name in ("MCPs", "mcps", "msps"):
+            alt = target_dir.with_name(alt_name)
+            if alt.exists():
+                target_dir = alt
+                break
 
     if not target_dir.exists() or not target_dir.is_dir():
         return discovered
@@ -139,13 +250,10 @@ def _discover_installed_from_directory(mcp_dir: Optional[Path]) -> dict[str, dic
     except OSError:
         return discovered
 
+    skip_names = {"__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+
     for entry in entries:
-        if entry.name.startswith(".") or entry.name.lower() in (
-            "__pycache__",
-            "node_modules",
-            ".venv",
-            "venv",
-        ):
+        if entry.name.startswith(".") or entry.name.lower() in skip_names:
             continue
 
         # Case 1: Standalone JSON manifest describing one or multiple MCP servers
@@ -170,76 +278,45 @@ def _discover_installed_from_directory(mcp_dir: Optional[Path]) -> dict[str, dic
                     }
             continue
 
-        # Case 2: Standalone Python MCP script directly inside mcps/
-        if entry.is_file() and entry.suffix.lower() == ".py":
+        # Case 2: Standalone Python/JS MCP script directly inside MCPs/
+        if entry.is_file() and entry.suffix.lower() in (".py", ".js", ".mjs"):
+            runner = "python" if entry.suffix.lower() == ".py" else "node"
             discovered[entry.stem] = {
-                "command": "python",
+                "command": runner,
                 "args": [str(entry)],
                 "_sourcePath": str(entry),
             }
             continue
 
-        # Case 3: Subdirectory representing an installed MCP server package
+        # Case 3: Subdirectory representing an installed MCP server package (or 1-level category folder)
         if entry.is_dir():
-            server_name = entry.name
-            manifest_candidates = [
-                entry / "mcp.json",
-                entry / "mcp_config.json",
-                entry / "server.json",
-            ]
-            loaded_cfg: Optional[dict[str, Any]] = None
-            for mf in manifest_candidates:
-                if mf.is_file():
-                    try:
-                        raw = json.loads(mf.read_text(encoding="utf-8"))
-                        if isinstance(raw, dict):
-                            if isinstance(raw.get("mcpServers"), dict) and raw["mcpServers"]:
-                                first_key = next(iter(raw["mcpServers"]))
-                                first_val = raw["mcpServers"][first_key]
-                                if isinstance(first_val, dict):
-                                    server_name = str(first_key)
-                                    loaded_cfg = dict(first_val)
-                            else:
-                                loaded_cfg = dict(raw)
-                            break
-                    except (OSError, json.JSONDecodeError):
-                        pass
+            direct = _infer_directory_mcp_config(entry)
+            if direct is not None:
+                srv_name, srv_cfg = direct
+                discovered[srv_name] = srv_cfg
+                continue
 
-            if loaded_cfg is None:
-                # Infer launch command from Python / Node entrypoint inside folder
-                py_entry = next(
-                    (
-                        p
-                        for p in (
-                            entry / "server.py",
-                            entry / "main.py",
-                            entry / "src" / "server.py",
-                        )
-                        if p.is_file()
-                    ),
-                    None,
-                )
-                if py_entry is not None:
-                    venv_py = entry / ".venv" / "Scripts" / "python.exe"
-                    loaded_cfg = {
-                        "command": str(venv_py) if venv_py.is_file() else "python",
-                        "args": [str(py_entry)],
-                    }
-                elif (entry / "package.json").is_file():
-                    loaded_cfg = {
-                        "command": "node",
-                        "args": [str(entry)],
-                    }
-                elif (entry / "pyproject.toml").is_file():
-                    loaded_cfg = {
-                        "command": "uv",
-                        "args": ["--directory", str(entry), "run", server_name],
-                    }
-                else:
-                    loaded_cfg = {"command": str(entry), "args": []}
+            # If folder has no direct markers, inspect 1-level nested subfolders
+            nested_found = False
+            try:
+                sub_entries = sorted(entry.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                sub_entries = []
+            for sub in sub_entries:
+                if not sub.is_dir() or sub.name.startswith(".") or sub.name.lower() in skip_names:
+                    continue
+                nested_match = _infer_directory_mcp_config(sub)
+                if nested_match is not None:
+                    srv_name, srv_cfg = nested_match
+                    discovered[srv_name] = srv_cfg
+                    nested_found = True
 
-            loaded_cfg["_sourcePath"] = str(entry)
-            discovered[server_name] = loaded_cfg
+            if not nested_found:
+                discovered[entry.name] = {
+                    "command": str(entry),
+                    "args": [],
+                    "_sourcePath": str(entry),
+                }
 
     return discovered
 
@@ -359,20 +436,38 @@ class McpManager:
             return {}
 
     def rescan(self) -> list[dict[str, Any]]:
-        """Re-discovers real MCP servers from disk directory + active host config JSON."""
+        """Re-discovers real MCP servers from C:\\Dev\\Tools\\MCPs, host configs, and nodedeck.local.json."""
         self._resolved_client_config = self._resolve_client_config_path()
 
-        # 1. Real servers installed under C:\Dev\Tools\mcps (or msps)
+        # 1. Real servers installed under C:\Dev\Tools\MCPs (or mcps/msps)
         dir_servers = _discover_installed_from_directory(self.settings.mcp_directory)
 
-        # 2. Active servers inside the real host config JSON
-        client_doc = self._read_json_dict(self._resolved_client_config)
-        active_map: dict[str, dict[str, Any]] = {}
-        raw_mcp_servers = client_doc.get("mcpServers")
-        if isinstance(raw_mcp_servers, dict):
-            for name, cfg in raw_mcp_servers.items():
+        # 1b. Merge custom/override MCP servers declared in conflict-free nodedeck.local.json
+        extra_local = getattr(self.settings, "extra_mcp_servers", None)
+        if isinstance(extra_local, dict):
+            for name, cfg in extra_local.items():
                 if isinstance(cfg, dict):
-                    active_map[str(name)] = dict(cfg)
+                    merged_local = {**dir_servers.get(str(name), {}), **cfg}
+                    merged_local.setdefault("_sourcePath", "nodedeck.local.json")
+                    dir_servers[str(name)] = merged_local
+
+        # 2. Active servers inside primary host config JSON + any additional read-only client configs
+        active_map: dict[str, dict[str, Any]] = {}
+        config_paths_to_read: list[Path] = []
+        if self._resolved_client_config is not None:
+            config_paths_to_read.append(self._resolved_client_config)
+        for raw_extra_cfg in getattr(self.settings, "mcp_client_config_paths", []) or []:
+            extra_path = _expand_path_str(str(raw_extra_cfg))
+            if extra_path is not None and extra_path not in config_paths_to_read:
+                config_paths_to_read.append(extra_path)
+
+        for cfg_path in config_paths_to_read:
+            client_doc = self._read_json_dict(cfg_path)
+            raw_mcp_servers = client_doc.get("mcpServers")
+            if isinstance(raw_mcp_servers, dict):
+                for name, cfg in raw_mcp_servers.items():
+                    if isinstance(cfg, dict) and str(name) not in active_map:
+                        active_map[str(name)] = {**cfg, "_sourcePath": str(cfg_path)}
 
         # 3. Previously disabled servers saved by NodeDeck / switcher
         disabled_doc = self._read_json_dict(self._disabled_store_path)
@@ -427,6 +522,8 @@ class McpManager:
             self._discovery_source = str(self._resolved_client_config)
         elif self.settings.mcp_directory and self.settings.mcp_directory.exists():
             self._discovery_source = str(self.settings.mcp_directory)
+        elif extra_local:
+            self._discovery_source = "nodedeck.local.json"
         else:
             self._discovery_source = "sin-configurar"
 

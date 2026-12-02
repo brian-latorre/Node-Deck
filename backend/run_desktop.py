@@ -62,8 +62,14 @@ class BootDiagnostics:
 
     def activate(self, *, install_hooks: bool = True) -> "BootDiagnostics":
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        # Open append line-buffered UTF-8 handle for defense-in-depth logging & faulthandler
-        self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
+        # Open append line-buffered UTF-8 handle for defense-in-depth logging & faulthandler;
+        # fall back cleanly if an external viewer or stale shell holds launcher_debug.log locked.
+        try:
+            self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            fallback_path = self.log_path.with_name("launcher_debug_fallback.log")
+            self.log_path = fallback_path
+            self._log_fp = open(self.log_path, "a", encoding="utf-8", buffering=1)
 
         # Defense-in-depth for pythonw.exe where sys.stdout / sys.stderr are None
         if sys.stdout is None:
@@ -245,6 +251,20 @@ def inspect_port_availability(host: str, port: int) -> dict[str, Any]:
             pass
 
 
+def probe_running_nodedeck(base_url: str, timeout_seconds: float = 0.6) -> bool:
+    """Returns True if an already-running NodeDeck backend answers GET /api/health on base_url."""
+    health_url = f"{base_url.rstrip('/')}/api/health"
+    req = urllib.request.Request(health_url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            if resp.status != 200:
+                return False
+            body = resp.read(2048).decode("utf-8", errors="ignore").lower()
+            return "nodedeck" in body or '"status"' in body or '"ok"' in body
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 def _wait_for_health(
     health_url: str,
     timeout_seconds: float = 12.0,
@@ -331,8 +351,15 @@ def main(
     *,
     diag: Optional[BootDiagnostics] = None,
     error_dialog_fn: Callable[[str, str], bool] = show_native_error_dialog,
+    argv: Optional[list[str]] = None,
 ) -> int:
     global _ACTIVE_DIAG
+
+    cli_args = sys.argv[1:] if argv is None else argv
+    start_in_tray = any(
+        arg.strip().lower() in ("--tray", "--start-in-tray", "--minimized", "/tray")
+        for arg in cli_args
+    )
 
     owned_diag = False
     if diag is None:
@@ -360,10 +387,11 @@ def main(
             enumerate_work_areas,
         )
         from app.desktop.single_instance import SingleInstanceGuard, signal_existing_instance
-        from app.desktop.tray import NodeDeckTray
+        from app.desktop.tray import NodeDeckTray, generate_nodedeck_ico
         from app.desktop.window import (
             DesktopWindowController,
             WindowBridgeApi,
+            get_theme_dwm_spec,
             resolve_webview2_storage_dir,
         )
         from app.main import create_app
@@ -376,17 +404,17 @@ def main(
         if not lock_acquired:
             existing_pid = guard.read_existing_pid()
             base_url = f"http://{cfg.host}:{cfg.port}"
-            focus_ok = signal_existing_instance(base_url=base_url)
+            focus_ok = False if start_in_tray else signal_existing_instance(base_url=base_url)
             diag.log(
                 "[BOOT 2/6] Single-instance mutex | "
-                f"mutex={guard.mutex_name} | acquired=False | "
+                f"mutex={guard.mutex_name} | acquired=False | start_in_tray={start_in_tray} | "
                 f"existing_pid={existing_pid} | focus_signal_ok={focus_ok} ({base_url}/api/window/focus)"
             )
             return 0
 
         diag.log(
             "[BOOT 2/6] Single-instance mutex | "
-            f"mutex={guard.mutex_name} | acquired=True | pid={os.getpid()}"
+            f"mutex={guard.mutex_name} | acquired=True | pid={os.getpid()} | start_in_tray={start_in_tray}"
         )
 
         # Configure rotating application logs (console safe even under pythonw.exe)
@@ -406,6 +434,14 @@ def main(
             f"occupying_pid={port_info['pid']} | process={port_info['processName']}"
         )
         if not port_info["available"]:
+            existing_base_url = f"http://{cfg.host}:{cfg.port}"
+            if probe_running_nodedeck(existing_base_url):
+                focus_ok = False if start_in_tray else signal_existing_instance(base_url=existing_base_url)
+                diag.log(
+                    "[BOOT 3/6] Live NodeDeck already serving port | "
+                    f"base_url={existing_base_url} | start_in_tray={start_in_tray} | focus_signal_ok={focus_ok}"
+                )
+                return 0
             raise RuntimeError(
                 f"El puerto {cfg.host}:{cfg.port} ya está ocupado "
                 f"(pid={port_info['pid']}, proceso={port_info['processName']}, detalle={port_info['error']})."
@@ -468,6 +504,8 @@ def main(
         ]
 
         runtime = app.state.runtime
+        active_theme = str(runtime.runtime_settings.get_settings().get("theme") or "plum-rose")
+        theme_spec = get_theme_dwm_spec(active_theme)
 
         def _persist_bounds(x: int, y: int, width: int, height: int) -> None:
             loop = server_thread.loop if server_thread is not None else None
@@ -480,6 +518,8 @@ def main(
         controller = DesktopWindowController(
             url=target_url,
             on_bounds_changed=_persist_bounds,
+            native_frame=True,
+            initial_visible=not start_in_tray,
         )
         dock = controller.compute_current_dock()
         init_x, init_y, init_w, init_h = dock.x, dock.y, dock.width, dock.height
@@ -509,7 +549,7 @@ def main(
             f"dpi_aware={dpi_ok} | monitors_count={len(monitors)} | "
             f"monitors={monitor_summary} | "
             f"target_rect=(x={init_x}, y={init_y}, w={init_w}, h={init_h}) | "
-            f"strategy={dock.strategy} | restored_saved={restored_saved}"
+            f"strategy={dock.strategy} | restored_saved={restored_saved} | start_in_tray={start_in_tray}"
         )
 
         controller.set_initial_normal_bounds(init_x, init_y, init_w, init_h)
@@ -521,14 +561,23 @@ def main(
 
         runtime.set_window_focus_callback(_on_wake_focus)
 
-        # [BOOT 6/6] pywebview creation & pystray startup
+        # Ensure assets/nodedeck.ico exists for native window title bar, tray, and shortcuts
+        icon_candidate = REPO_ROOT / "assets" / "nodedeck.ico"
+        if not icon_candidate.is_file():
+            try:
+                generate_nodedeck_ico(icon_candidate)
+            except Exception as exc:
+                diag.log(f"[BOOT 5/6] Warning generating nodedeck.ico: {exc}")
+
+        # [BOOT 6/6] pywebview creation (native OS frame for real Windows 11 Aero Snap) & pystray startup
         import webview
 
         gui_backend = "edgechromium" if os.name == "nt" else None
         storage_dir = resolve_webview2_storage_dir()
         diag.log(
             "[BOOT 6/6] Creating pywebview window | "
-            f"gui={gui_backend} | url={target_url} | storage_dir={storage_dir}"
+            f"gui={gui_backend} | url={target_url} | storage_dir={storage_dir} | "
+            f"frameless=False | hidden={start_in_tray}"
         )
 
         window = webview.create_window(
@@ -540,10 +589,11 @@ def main(
             width=init_w,
             height=init_h,
             min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-            frameless=True,
+            frameless=False,
             easy_drag=False,
             resizable=True,
-            background_color="#09080C",
+            hidden=start_in_tray,
+            background_color=str(theme_spec["captionHex"]),
         )
         controller.attach_window(window)
 
@@ -587,9 +637,10 @@ def main(
         except Exception:
             pass
 
-        icon_candidate = REPO_ROOT / "assets" / "nodedeck.ico"
         tray = NodeDeckTray(
             on_toggle_visibility=controller.toggle_visibility,
+            on_show_and_focus=controller.show_and_focus,
+            on_hide_to_tray=controller.hide_to_tray,
             on_redock=lambda: controller.redock_top_vertical(),
             on_exit=_request_exit,
             icon_path=icon_candidate if icon_candidate.is_file() else None,
@@ -599,21 +650,25 @@ def main(
         def _on_webview_ready() -> None:
             nonlocal window_opened
             window_opened = True
-            frame_ok = controller.configure_native_frame()
+            frame_ok = controller.configure_native_frame(
+                theme_id=active_theme,
+                icon_path=icon_candidate if icon_candidate.is_file() else None,
+            )
             tray_ok = tray.start()
             hotkey_ok = hotkey.start()
             diag.log(
                 "[BOOT 6/6] pywebview ready & pystray started | "
                 f"native_frame={frame_ok} | tray_started={tray_ok} | hotkey_started={hotkey_ok} | "
-                f"rect=({init_x},{init_y},{init_w}x{init_h})"
+                f"start_in_tray={start_in_tray} | rect=({init_x},{init_y},{init_w}x{init_h})"
             )
             logger.info(
-                "Ventana lista en x=%s y=%s (%sx%s, estrategia base=%s)",
+                "Ventana lista en x=%s y=%s (%sx%s, estrategia base=%s, bandeja=%s)",
                 init_x,
                 init_y,
                 init_w,
                 init_h,
                 dock.strategy,
+                start_in_tray,
             )
 
         try:

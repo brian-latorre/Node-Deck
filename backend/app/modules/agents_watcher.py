@@ -334,6 +334,22 @@ class AgentsWatcher:
                     "isElectronHelper": is_helper,
                 }
 
+        # 5. Check custom patterns defined in conflict-free nodedeck.local.json
+        extra_patterns = (
+            getattr(self.settings, "agent_process_patterns", None)
+            if self.settings is not None
+            else None
+        )
+        if isinstance(extra_patterns, list):
+            for raw_pattern in extra_patterns:
+                pat = str(raw_pattern).strip().lower()
+                if pat and (pat in low_name or pat in low_cmd):
+                    return {
+                        "kind": "mcp",
+                        "label": str(raw_pattern).strip(),
+                        "role": "Agente local (nodedeck.local.json)",
+                    }
+
         return None
 
     @staticmethod

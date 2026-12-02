@@ -143,11 +143,13 @@ export interface McpStatusResponse {
   estimatedContextTokens?: number;
 }
 
-export type ProjectEnvironment = 'development' | 'ai-dev';
+export type ProjectEnvironment = 'development' | 'ai-dev' | 'mcps';
 
 export type TechStackTag =
   | 'Python'
   | 'React'
+  | 'Node/TS'
+  | 'MCP'
   | 'Minecraft/Packwiz'
   | 'Docker'
   | 'FastAPI';
@@ -313,6 +315,50 @@ export interface GitCheckpointResponse {
   created: boolean;
   label: string | null;
   message: string;
+}
+
+export interface LocalConfigSummary {
+  scanRootsCount: number;
+  extraServicesCount: number;
+  extraMcpServersCount: number;
+  agentPatternsCount: number;
+  mcpClientConfigPathsCount: number;
+}
+
+export interface LocalConfigStatus {
+  exists: boolean;
+  path: string;
+  examplePath: string;
+  modifiedAt: string | null;
+  mtime: number;
+  overrides: Record<string, unknown>;
+  summary: LocalConfigSummary;
+}
+
+export interface LocalConfigReloadResult extends LocalConfigStatus {
+  projectsCount?: number;
+  mcpServersCount?: number;
+}
+
+export interface DesktopIntegrationStatus {
+  supported: boolean;
+  platform: string;
+  hasNativeExe: boolean;
+  exePath: string;
+  iconPath: string;
+  desktopShortcutExists: boolean;
+  desktopShortcutPath: string;
+  startMenuShortcutExists: boolean;
+  startMenuShortcutPath: string;
+  startupEnabled: boolean;
+  startupMethod: 'startup-folder' | 'registry' | 'none' | string;
+  startupPath: string;
+}
+
+export interface DesktopIntegrationActionResult {
+  ok: boolean;
+  message: string;
+  status: DesktopIntegrationStatus;
 }
 
 export interface StopDetectedServiceResult extends ActionResult {
@@ -509,6 +555,7 @@ export interface INodeDeckAdapter {
   safeRestartClient(): Promise<ActionResult>;
   setSimulatedActiveAgents(count: number): Promise<AgentOrchestrationState>;
   setAgentsLockOverride(overrideCount: number | null): Promise<AgentOrchestrationState>;
+  rescanProjects(): Promise<ProjectEntry[]>;
   runProjectAction(
     projectId: string,
     action: ProjectActionType
@@ -516,6 +563,14 @@ export interface INodeDeckAdapter {
   getProjectContext(projectId: string): Promise<ProjectContextResponse>;
   createProjectCheckpoint(projectId: string): Promise<GitCheckpointResponse>;
   triggerSelfUpdate(): Promise<ActionResult>;
+  getLocalConfig(): Promise<LocalConfigStatus>;
+  initLocalConfig(): Promise<LocalConfigStatus>;
+  reloadLocalConfig(): Promise<LocalConfigReloadResult>;
+  getDesktopIntegration(): Promise<DesktopIntegrationStatus>;
+  setWindowsStartup(enabled: boolean): Promise<DesktopIntegrationActionResult>;
+  installDesktopShortcuts(
+    includeStartup?: boolean
+  ): Promise<DesktopIntegrationActionResult>;
   triggerAgentSimulation(
     onTick: (state: AgentOrchestrationState) => void
   ): () => void;
